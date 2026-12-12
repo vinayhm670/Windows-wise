@@ -38,11 +38,12 @@ export const RolePicker: React.FC<RolePickerProps> = ({
           Offline Local-Network Emergency Signalling (No Internet / No Cloud)
         </div>
         <h1 style={{ margin: '0 0 8px', fontSize: '2rem' }}>
-          The Short Window
+          FLOODGUARD 360 • The Short Window
         </h1>
         <p className="muted" style={{ maxWidth: 680, margin: '0 auto 18px', fontSize: '0.98rem' }}>
-          When a field device gets only a few unpredictable seconds of network connectivity at
-          40 bytes/sec, it sends what matters most FIRST in three encrypted binary layers.
+          Multi-calamity Natural Disaster Intelligence &amp; SWBP Emergency Signalling: even when
+          network connectivity fails, local monitoring continues and delivers critical alerts first
+          when the next 3-second window opens.
         </p>
 
         <div className="flex-wrap" style={{ justifyContent: 'center', marginBottom: 18 }}>

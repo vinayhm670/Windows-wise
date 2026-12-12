@@ -16,24 +16,25 @@ import type {
  */
 
 export const SCENARIO_GROUPS: Record<ScenarioGroup, { id: ScenarioGroup; name: string; label: string }> = {
-  0: { id: 0, name: 'water', label: 'Flood / Water Gauge' },
-  1: { id: 1, name: 'air', label: 'Air Quality Sensor' },
+  0: { id: 0, name: 'water', label: 'Flood & Disaster Sensors' },
+  1: { id: 1, name: 'air', label: 'Environmental / Air Sensor' },
   2: { id: 2, name: 'sos', label: 'Personal SOS Beacon' },
 };
 
 export const DEVICE_ID_RANGES = {
-  water: { min: 1, max: 999, demoDefault: 101, label: 'Water gauges (1-999)' },
-  air: { min: 1000, max: 1999, demoDefault: 1001, label: 'Air sensors (1000-1999)' },
+  water: { min: 1, max: 999, demoDefault: 101, label: 'Disaster gauges (1-999)' },
+  air: { min: 1000, max: 1999, demoDefault: 1001, label: 'Environmental / Air sensors (1000-1999)' },
   sos: { min: 2000, max: 65535, demoDefault: 2041, label: 'SOS devices (2000+)' },
 } as const;
 
 export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
-  // Water / Flood gauge events
+  // Water / Flood & Multi-Disaster sensor events
   10: {
     code: 10,
     name: 'WATER_NORMAL',
     label: 'Water level normal / heartbeat',
     priority: 10,
+    priorityTier: 'LOW',
     scenario: 0,
     severity: 'normal',
     isCancel: false,
@@ -42,8 +43,9 @@ export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
   11: {
     code: 11,
     name: 'WATER_WATCH',
-    label: 'Water rising: Watch',
+    label: 'Normal telemetry / Watch',
     priority: 40,
+    priorityTier: 'MEDIUM',
     scenario: 0,
     severity: 'watch',
     isCancel: false,
@@ -52,8 +54,9 @@ export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
   12: {
     code: 12,
     name: 'WATER_WARNING',
-    label: 'Water rising: Warning',
+    label: 'Early Warning: approaching danger',
     priority: 70,
+    priorityTier: 'HIGH',
     scenario: 0,
     severity: 'warning',
     isCancel: false,
@@ -62,20 +65,22 @@ export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
   13: {
     code: 13,
     name: 'WATER_CRITICAL',
-    label: 'Water level critical, flood',
-    priority: 100,
+    label: 'Danger: critical disaster threshold',
+    priority: 95,
+    priorityTier: 'CRITICAL',
     scenario: 0,
     severity: 'critical',
     isCancel: false,
     isHeartbeat: false,
   },
 
-  // Air quality events (optional mode, shares structure with water mode)
+  // Air quality / Environmental events
   20: {
     code: 20,
     name: 'AIR_NORMAL',
     label: 'Air quality normal',
     priority: 10,
+    priorityTier: 'LOW',
     scenario: 1,
     severity: 'normal',
     isCancel: false,
@@ -84,8 +89,9 @@ export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
   21: {
     code: 21,
     name: 'AIR_WATCH',
-    label: 'Air Watch',
+    label: 'Air Watch / Telemetry',
     priority: 40,
+    priorityTier: 'MEDIUM',
     scenario: 1,
     severity: 'watch',
     isCancel: false,
@@ -94,8 +100,9 @@ export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
   22: {
     code: 22,
     name: 'AIR_UNHEALTHY',
-    label: 'Air Unhealthy',
+    label: 'Air Early Warning / Unhealthy',
     priority: 70,
+    priorityTier: 'HIGH',
     scenario: 1,
     severity: 'warning',
     isCancel: false,
@@ -104,20 +111,22 @@ export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
   23: {
     code: 23,
     name: 'AIR_HAZARDOUS',
-    label: 'Air Hazardous',
-    priority: 100,
+    label: 'Air Danger / Hazardous',
+    priority: 95,
+    priorityTier: 'CRITICAL',
     scenario: 1,
     severity: 'critical',
     isCancel: false,
     isHeartbeat: false,
   },
 
-  // Personal SOS events
+  // Personal SOS events (Highest CRITICAL priority)
   30: {
     code: 30,
     name: 'SOS_LOST',
     label: 'SOS: Lost',
     priority: 100,
+    priorityTier: 'CRITICAL',
     scenario: 2,
     severity: 'critical',
     isCancel: false,
@@ -128,6 +137,7 @@ export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
     name: 'SOS_MEDICAL',
     label: 'SOS: Medical emergency',
     priority: 100,
+    priorityTier: 'CRITICAL',
     scenario: 2,
     severity: 'critical',
     isCancel: false,
@@ -138,6 +148,7 @@ export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
     name: 'SOS_DANGER',
     label: 'SOS: Danger/threat',
     priority: 100,
+    priorityTier: 'CRITICAL',
     scenario: 2,
     severity: 'critical',
     isCancel: false,
@@ -148,6 +159,7 @@ export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
     name: 'SOS_TRAPPED',
     label: 'SOS: Trapped',
     priority: 100,
+    priorityTier: 'CRITICAL',
     scenario: 2,
     severity: 'critical',
     isCancel: false,
@@ -158,6 +170,7 @@ export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
     name: 'SOS_CANCELLED',
     label: 'SOS cancelled, replaces earlier SOS',
     priority: 100,
+    priorityTier: 'CRITICAL',
     scenario: 2,
     severity: 'normal',
     isCancel: true,
@@ -168,6 +181,7 @@ export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
     name: 'SOS_SAFE',
     label: 'I am safe / check-in',
     priority: 40,
+    priorityTier: 'MEDIUM',
     scenario: 2,
     severity: 'normal',
     isCancel: false,
@@ -180,6 +194,7 @@ export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
     name: 'SENSOR_FAULT',
     label: 'Sensor fault suspected',
     priority: 70,
+    priorityTier: 'HIGH',
     scenario: 0,
     severity: 'fault',
     isCancel: false,
@@ -189,7 +204,8 @@ export const EVENT_CODEBOOK: Record<EventCode, EventDefinition> = {
     code: 91,
     name: 'LOW_BATTERY',
     label: 'Low battery',
-    priority: 40,
+    priority: 10,
+    priorityTier: 'LOW',
     scenario: 0,
     severity: 'watch',
     isCancel: false,
@@ -208,7 +224,7 @@ export const ACK_CODEBOOK: Record<AckCode, AckDefinition> = {
 
 export const WATER_AIR_BAND_LABELS: Record<WaterAirBand, string> = {
   0: 'normal',
-  1: 'high',
+  1: 'early warning',
   2: 'danger',
 };
 

@@ -5,6 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { WebSocketServer } from 'ws';
 import { RoomManager, type WsRole } from './roomManager.js';
+import { DisasterStorage } from './storage.js';
 
 function getArgValue(flag: string): string | undefined {
   const idx = process.argv.indexOf(flag);
@@ -57,7 +58,9 @@ if (!isDevMode && fs.existsSync(distClientDir)) {
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
-const roomManager = new RoomManager();
+const dbPath = path.resolve(import.meta.dirname, 'data', 'disaster-monitor.db');
+const storage = new DisasterStorage(dbPath);
+const roomManager = new RoomManager(storage);
 
 wss.on('connection', (ws, req) => {
   const url = new URL(req.url ?? '/ws', `http://${req.headers.host ?? 'localhost'}`);

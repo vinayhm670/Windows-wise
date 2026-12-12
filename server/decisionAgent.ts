@@ -7,12 +7,18 @@ import {
   getDeviceScenarioFromId,
 } from '../shared/codebook.js';
 import {
+  DISASTER_SENSORS,
+  getDisasterSensorById,
+  unpackSensorWireValue,
+} from '../shared/disasters.js';
+import {
   decodeCoordinates,
   decodeLayerWithCandidates,
   encodeAck,
   expectedWireLength,
   unpackHeaderByte,
 } from '../shared/binaryFormat.js';
+import { DisasterStorage } from './storage.js';
 import type {
   AckCode,
   AckFrame,
@@ -65,14 +71,16 @@ function buildDeviceSummary(d: DeviceStatusSnapshot): string {
     return `SOS beacon ${d.deviceId}: standby`;
   }
 
-  // Water or Air sensor summary
+  // Disaster / Water / Air sensor summary
   if (d.eventCode === 90) {
     return `Device ${d.deviceId}: sensor fault suspected (spike rejected, not a flood alarm)`;
   }
-  const unit = d.scenario === 1 ? 'AQI' : 'cm';
+  const sensor = getDisasterSensorById(d.deviceId);
+  const unit = sensor?.unit ?? (d.scenario === 1 ? 'AQI' : 'cm');
+  const shownVal = d.displayValue ?? d.value;
   const parts: string[] = [];
-  if (d.value !== null) {
-    parts.push(`${d.value} ${unit}`);
+  if (shownVal !== null && shownVal !== undefined) {
+    parts.push(`${shownVal} ${unit}`);
   }
   if (d.ratePer10Min !== null) {
     const sign = d.ratePer10Min >= 0 ? '+' : '';
@@ -83,16 +91,30 @@ function buildDeviceSummary(d: DeviceStatusSnapshot): string {
   if (d.confirmed !== null && d.eventCode !== 10 && d.eventCode !== 20) {
     parts.push(d.confirmed ? 'confirmed' : 'not confirmed');
   }
+  const titlePrefix = sensor ? `${sensor.title} (${d.deviceId})` : d.eventLabel;
   if (parts.length === 0) {
-    return `${d.eventLabel} (${d.deviceId})`;
+    return `${titlePrefix}: ${d.eventLabel}`;
   }
-  return `${d.eventLabel}: ${parts.join(', ')}`;
+  const statusTag =
+    d.alertLevel === 'critical'
+      ? 'DANGER'
+      : d.alertLevel === 'warning' || d.alertLevel === 'watch'
+        ? 'EARLY WARNING'
+        : 'NORMAL';
+  return `${titlePrefix} [${statusTag}]: ${parts.join(', ')}`;
 }
 
 function createInitialDevice(deviceId: number): DeviceStatusSnapshot {
   const scenario = getDeviceScenarioFromId(deviceId);
+  const sensor = getDisasterSensorById(deviceId);
   return {
     deviceId,
+    packetId: undefined,
+    disasterType: sensor?.disasterType,
+    disasterTitle: sensor?.title,
+    locationName: sensor?.locationName,
+    unit: sensor?.unit ?? (scenario === 1 ? 'AQI' : 'cm'),
+    sourceKind: sensor?.defaultSourceKind ?? 'simulated',
     scenario,
     eventCode: null,
     eventLabel: scenario === 2 ? 'Standby' : 'Waiting for heartbeat',
@@ -106,12 +128,14 @@ function createInitialDevice(deviceId: number): DeviceStatusSnapshot {
     acknowledgedLayers: { 1: false, 2: false, 3: false },
     band: null,
     value: null,
+    displayValue: null,
     ratePer10Min: null,
     batteryPercent: null,
     confirmed: null,
     minutesSinceStart: null,
-    latitude: null,
-    longitude: null,
+    history: [],
+    latitude: sensor?.latitude ?? null,
+    longitude: sensor?.longitude ?? null,
     hasFineLocation: false,
     locationAgeMinutes: null,
     accuracyBand: null,
@@ -151,18 +175,23 @@ export class DecisionAgent {
   private decisions: DecisionLogEntry[] = [];
   private timelines: WindowTimelineRecord[] = [];
   private activeWindowId: string | null = null;
+  private storage: DisasterStorage;
   private stats = {
     totalFramesReceived: 0,
     totalFramesRejected: 0,
     totalDuplicatesIgnored: 0,
     totalAcksSent: 0,
+    deliveredAlertsCount: 0,
+    readingsReceivedCount: 0,
   };
   private decisionSeq = 0;
 
-  constructor(room: string, silentTimeoutMs = 15_000) {
+  constructor(room: string, silentTimeoutMs = 15_000, storage?: DisasterStorage) {
     this.room = room;
     this.silentTimeoutMs = silentTimeoutMs;
+    this.storage = storage ?? new DisasterStorage(':memory:');
     this.knownDevices = new Set([
+      ...DISASTER_SENSORS.map((s) => s.deviceId),
       DEVICE_ID_RANGES.water.demoDefault,
       DEVICE_ID_RANGES.air.demoDefault,
       DEVICE_ID_RANGES.sos.demoDefault,
@@ -394,6 +423,7 @@ export class DecisionAgent {
     // Track if this is a brand-new counter for this device
     if (device.lastCounter !== decoded.counter) {
       device.lastCounter = decoded.counter;
+      device.packetId = `${deviceId}-${decoded.counter}`;
       device.layersReceived = { 1: false, 2: false, 3: false };
       device.layerTimestamps = { 1: null, 2: null, 3: null };
       device.acknowledgedLayers = { 1: false, 2: false, 3: false };
@@ -495,28 +525,97 @@ export class DecisionAgent {
           reason = `Layer 1 alert from device ${deviceId}: ${def.label} (code ${def.code}, priority ${def.priority})`;
         }
         device.alertLevel = nextSeverity;
+        if (def.code >= 30 && def.code <= 33) {
+          const packetId = device.packetId ?? `${deviceId}-${decoded.counter}`;
+          this.storage.recordAlert({
+            room: this.room,
+            packetId,
+            deviceId,
+            disasterType: 'environmental',
+            severity: nextSeverity,
+            title: def.label,
+            reason,
+            acked: true,
+            createdAt: now,
+          });
+          this.stats.deliveredAlertsCount = this.storage.getRoomCounts(this.room).alertsCount;
+        }
       }
 
       acks.push(this.makeAck(1, deviceId, decoded.counter, 1));
       device.acknowledgedLayers[1] = true;
     } else if (decoded.layer === 2) {
       if (decoded.payload.kind === 'water_air') {
+        const sensor = getDisasterSensorById(deviceId);
         device.band = decoded.payload.band;
         device.value = decoded.payload.value;
-        const unit = decoded.header.scenario === 1 ? 'AQI' : 'cm';
+        const displayVal = sensor
+          ? unpackSensorWireValue(sensor, decoded.payload.value)
+          : decoded.payload.value;
+        device.displayValue = displayVal;
+        const unit = sensor?.unit ?? (decoded.header.scenario === 1 ? 'AQI' : 'cm');
         const bandText = WATER_AIR_BAND_LABELS[decoded.payload.band];
 
         if (!layerSet.has(1)) {
           action = 'request_resend';
-          reason = `Layer 2 arrived (${decoded.payload.value} ${unit}, band: ${bandText}) for #${decoded.counter}, but Layer 1 is missing -> requested resend of Layer 1`;
+          reason = `Layer 2 arrived (${displayVal} ${unit}, band: ${bandText}) for #${decoded.counter}, but Layer 1 is missing -> requested resend of Layer 1`;
           acks.push(this.makeAck(4, deviceId, decoded.counter, 1));
-        } else if (decoded.payload.band === 2 && device.alertLevel !== 'critical' && device.eventCode !== 90) {
+        } else if (decoded.payload.band === 2 && device.eventCode !== 90) {
           device.alertLevel = 'critical';
           action = 'raise_alarm';
-          reason = `Layer 2 danger reading (${decoded.payload.value} ${unit}) escalated device ${deviceId} to critical`;
+          reason = `${sensor?.title ?? `Device ${deviceId}`} DANGER (${displayVal} ${unit})`;
+        } else if (decoded.payload.band === 1 && device.eventCode !== 90) {
+          device.alertLevel = 'warning';
+          action = 'raise_alarm';
+          reason = `${sensor?.title ?? `Device ${deviceId}`} EARLY WARNING (${displayVal} ${unit})`;
+        } else if (decoded.payload.band === 0 && device.eventCode !== 90) {
+          device.alertLevel = 'normal';
+          action = 'keep_normal';
+          reason = `${sensor?.title ?? `Device ${deviceId}`} normal reading (${displayVal} ${unit})`;
         } else {
           action = device.alertLevel === 'normal' ? 'keep_normal' : 'raise_alarm';
-          reason = `Layer 2 confirmed severity on device ${deviceId}: ${bandText} (${decoded.payload.value} ${unit})`;
+          reason = `Layer 2 confirmed severity on device ${deviceId}: ${bandText} (${displayVal} ${unit})`;
+        }
+
+        // Record history & persist to SQLite database
+        const pointStatus: 'normal' | 'early_warning' | 'danger' =
+          device.alertLevel === 'critical'
+            ? 'danger'
+            : device.alertLevel === 'warning' || device.alertLevel === 'watch'
+              ? 'early_warning'
+              : 'normal';
+        device.history = [
+          ...(device.history ?? []),
+          { value: displayVal, timestamp: now, status: pointStatus },
+        ].slice(-24);
+
+        this.stats.readingsReceivedCount++;
+        const packetId = device.packetId ?? `${deviceId}-${decoded.counter}`;
+        this.storage.recordReading({
+          room: this.room,
+          packetId,
+          deviceId,
+          disasterType: sensor?.disasterType ?? 'flood',
+          eventCode: device.eventCode ?? 11,
+          value: displayVal,
+          unit,
+          alertLevel: device.alertLevel,
+          sourceKind: device.sourceKind ?? 'simulated',
+          createdAt: now,
+        });
+        if (device.alertLevel === 'critical' || device.alertLevel === 'warning') {
+          this.storage.recordAlert({
+            room: this.room,
+            packetId,
+            deviceId,
+            disasterType: sensor?.disasterType ?? 'flood',
+            severity: device.alertLevel,
+            title: sensor?.title ?? `Device ${deviceId}`,
+            reason,
+            acked: true,
+            createdAt: now,
+          });
+          this.stats.deliveredAlertsCount = this.storage.getRoomCounts(this.room).alertsCount;
         }
       } else {
         // SOS coarse location
@@ -684,11 +783,14 @@ export class DecisionAgent {
     this.decisions = [];
     this.timelines = [];
     this.activeWindowId = null;
+    this.storage.clearRoom(this.room);
     this.stats = {
       totalFramesReceived: 0,
       totalFramesRejected: 0,
       totalDuplicatesIgnored: 0,
       totalAcksSent: 0,
+      deliveredAlertsCount: 0,
+      readingsReceivedCount: 0,
     };
   }
 
@@ -697,6 +799,7 @@ export class DecisionAgent {
     for (const [id, d] of this.devices.entries()) {
       devicesObj[id] = {
         ...d,
+        history: d.history ? [...d.history] : [],
         layersReceived: { ...d.layersReceived },
         layerTimestamps: { ...d.layerTimestamps },
         acknowledgedLayers: { ...d.acknowledgedLayers },

@@ -95,7 +95,7 @@ export const ReceiverView: React.FC<ReceiverViewProps> = ({
           {activeAlerts.map((d) => (
             <div key={d.deviceId} style={{ marginTop: 4, fontSize: '0.95rem' }}>
               <span className={severityBadgeClass(d.alertLevel)} style={{ marginRight: 8 }}>
-                {d.alertLevel}
+                {d.alertLevel === 'critical' ? 'DANGER – EXTREME SEVERITY' : d.alertLevel}
               </span>
               <strong>{d.summaryText}</strong>
             </div>
@@ -147,10 +147,24 @@ export const ReceiverView: React.FC<ReceiverViewProps> = ({
           </div>
         </div>
 
-        <div className="grid-3">
+        <div className="kpi-grid">
+          <div className="stat-box">
+            <div className="stat-label">Active Devices</div>
+            <div className="stat-value">{devices.length}</div>
+          </div>
           <div className="stat-box">
             <div className="stat-label">Layers Processed</div>
             <div className="stat-value">{dashboard?.stats.totalFramesReceived ?? 0}</div>
+          </div>
+          <div className="stat-box">
+            <div className="stat-label">Readings Received</div>
+            <div className="stat-value">{dashboard?.stats.readingsReceivedCount ?? 0}</div>
+          </div>
+          <div className="stat-box">
+            <div className="stat-label">Delivered Alerts (ACKed)</div>
+            <div className="stat-value" style={{ color: '#38bdf8' }}>
+              {dashboard?.stats.deliveredAlertsCount ?? 0}
+            </div>
           </div>
           <div className="stat-box">
             <div className="stat-label">Corrupt / Cut Rejected</div>
@@ -200,15 +214,28 @@ export const ReceiverView: React.FC<ReceiverViewProps> = ({
                   <div className="card-header" style={{ marginBottom: 6 }}>
                     <div>
                       <strong>
-                        {d.scenario === 2 ? `SOS User ${d.deviceId}` : `Gauge ${d.deviceId}`}
+                        {d.scenario === 2
+                          ? `SOS User ${d.deviceId}`
+                          : d.disasterTitle ?? `Gauge ${d.deviceId}`}
                       </strong>{' '}
                       <span className="muted">
-                        ({evDef ? `Code ${evDef.code}` : 'Pending'})
+                        (#{d.deviceId} • {evDef ? `Code ${evDef.code}` : 'Pending'})
                       </span>
                     </div>
-                    <span className={severityBadgeClass(d.alertLevel)}>
-                      {d.alertLevel}
-                    </span>
+                    <div className="flex-wrap">
+                      {d.scenario !== 2 && (
+                        <span className="pill" style={{ fontSize: '0.7rem' }}>
+                          {d.sourceKind === 'hardware' ? 'REAL HARDWARE' : 'SIMULATED'}
+                        </span>
+                      )}
+                      <span className={severityBadgeClass(d.alertLevel)}>
+                        {d.alertLevel === 'critical'
+                          ? 'DANGER'
+                          : d.alertLevel === 'warning' || d.alertLevel === 'watch'
+                            ? 'EARLY WARNING'
+                            : d.alertLevel}
+                      </span>
+                    </div>
                   </div>
 
                   {/* Plain-English status / rescuer sentence */}
@@ -217,8 +244,21 @@ export const ReceiverView: React.FC<ReceiverViewProps> = ({
                   </div>
 
                   <div className="muted" style={{ marginBottom: 8 }}>
-                    Last heard: <strong>{formatAge(d.lastHeardAt)}</strong> • Counter:{' '}
-                    <span className="mono">#{d.lastCounter ?? '—'}</span>
+                    Last heard: <strong>{formatAge(d.lastHeardAt)}</strong> • Packet:{' '}
+                    <span className="mono">{d.packetId ?? `#${d.lastCounter ?? '—'}`}</span>
+                    {d.locationName && ` • ${d.locationName}`}
+                    {d.history && d.history.length > 1 && (
+                      <div>
+                        Recent readings:{' '}
+                        <span className="mono">
+                          {d.history
+                            .slice(-6)
+                            .map((h) => h.value)
+                            .join(' → ')}{' '}
+                          {d.unit ?? ''}
+                        </span>
+                      </div>
+                    )}
                     {d.scenario === 2 && d.latitude !== null && d.longitude !== null && (
                       <span>
                         {' '}

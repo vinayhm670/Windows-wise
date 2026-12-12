@@ -1,13 +1,15 @@
 import { EVENT_CODEBOOK, getLayersRequiredForEvent } from '../../shared/codebook.js';
-import type { EventCode, LayerNumber, TelemetryMessageInput } from '../../shared/types.js';
+import type { EventCode, LayerNumber, PriorityTier, TelemetryMessageInput } from '../../shared/types.js';
 
 export interface QueuedMessage {
-  id: string;
+  id: string; // packetId: `${deviceId}-${counter}`
+  packetId: string;
   situationKey: string;
   deviceId: number;
   counter: number;
   eventCode: EventCode;
   priority: number;
+  priorityTier: PriorityTier;
   createdAt: number;
   message: TelemetryMessageInput;
   // Ordered layers remaining to send/ack, e.g. [1, 2, 3] or [1, 2] on low battery
@@ -31,15 +33,16 @@ export function getSituationKey(deviceId: number, eventCode: EventCode): string 
 }
 
 /**
- * Value-first priority queue enforcing all four sender queue rules:
- * 1. A newer message about the SAME situation replaces the older unsent one.
- * 2. A MORE SERIOUS situation goes first and the older lower-priority one is HELD, not deleted.
- * 3. A routine heartbeat never pushes aside an unsent emergency.
- * 4. Unacknowledged layers stay queued and are retried in the next window;
- *    low battery drops Layer 3 (sends Layers 1 and 2 only).
+ * Value-first priority queue enforcing SWBP Layers 2 & 3:
+ * 1. Manual SOS (100, CRITICAL) > Confirmed Danger (95, CRITICAL) > Early Warning (70, HIGH) > Normal Reading (40, MEDIUM) > Device Status (10, LOW).
+ * 2. A newer message about the SAME situation replaces the older unsent one (filtering superseded routine readings).
+ * 3. A MORE SERIOUS situation goes first and the older lower-priority one is HELD, not deleted.
+ * 4. A routine heartbeat never pushes aside an unsent emergency.
+ * 5. Never marks a message delivered without a valid receiver ACK; retains unacknowledged packets for retry.
  */
 export class ValueFirstPriorityQueue {
   private items: QueuedMessage[] = [];
+  private deliveredPacketIds = new Set<string>();
 
   enqueue(
     message: TelemetryMessageInput,
@@ -48,8 +51,9 @@ export class ValueFirstPriorityQueue {
     const def = EVENT_CODEBOOK[message.eventCode];
     const situationKey = getSituationKey(message.deviceId, message.eventCode);
     const now = options.now ?? Date.now();
+    const packetId = `${message.deviceId}-${message.counter}`;
 
-    // Rule 3: Routine heartbeat never pushes aside (or wastes bandwidth ahead of) an unsent emergency
+    // Rule: Routine heartbeat never pushes aside (or wastes bandwidth ahead of) an unsent emergency
     if (def.isHeartbeat) {
       const hasEmergencyForDevice = this.items.some(
         (existing) => existing.deviceId === message.deviceId && existing.priority > def.priority
@@ -71,19 +75,30 @@ export class ValueFirstPriorityQueue {
     const existingIdx = this.items.findIndex((item) => item.situationKey === situationKey);
     const replacedPrevious = existingIdx !== -1;
 
-    // Preserve replacesEarlier flag if it explicitly replaces an older message of the same situation
+    // Protect higher-priority unsent emergency packets: a lower-priority routine reading
+    // cannot overwrite an already-queued emergency for the same device.
+    if (replacedPrevious && this.items[existingIdx].priority > def.priority && def.priorityTier !== 'CRITICAL') {
+      return {
+        item: this.items[existingIdx],
+        replacedPrevious: false,
+        skippedHeartbeat: true,
+      };
+    }
+
     const normalizedMessage: TelemetryMessageInput = {
       ...message,
       replacesEarlier: message.replacesEarlier || replacedPrevious || message.eventCode === 34,
     };
 
     const nextItem: QueuedMessage = {
-      id: `${message.deviceId}-${message.counter}`,
+      id: packetId,
+      packetId,
       situationKey,
       deviceId: message.deviceId,
       counter: message.counter,
       eventCode: message.eventCode,
       priority: def.priority,
+      priorityTier: def.priorityTier,
       createdAt: now,
       message: normalizedMessage,
       requiredLayers,
@@ -92,10 +107,8 @@ export class ValueFirstPriorityQueue {
     };
 
     if (replacedPrevious) {
-      // Rule 1: Newer message about the same situation replaces the older one
       this.items[existingIdx] = nextItem;
     } else {
-      // Rule 2: Different situation -> keep existing held items, sort by priority
       this.items.push(nextItem);
     }
 
@@ -152,8 +165,8 @@ export class ValueFirstPriorityQueue {
   }
 
   /**
-   * Marks a layer acknowledged by the receiver and removes the message once all
-   * required layers have been acknowledged.
+   * Marks a layer acknowledged by the receiver and removes the message ONLY once
+   * all required layers have valid ACKs.
    */
   acknowledgeLayer(deviceId: number, counter: number, layer: LayerNumber): boolean {
     const idx = this.items.findIndex((i) => i.deviceId === deviceId && i.counter === counter);
@@ -164,6 +177,7 @@ export class ValueFirstPriorityQueue {
 
     const allAcked = item.requiredLayers.every((req) => item.ackedLayers.has(req));
     if (allAcked) {
+      this.deliveredPacketIds.add(item.packetId);
       this.items.splice(idx, 1);
     }
     return true;
@@ -180,6 +194,16 @@ export class ValueFirstPriorityQueue {
     return true;
   }
 
+  getPendingEmergencyCount(): number {
+    return this.items.filter(
+      (i) => i.priorityTier === 'CRITICAL' || i.priorityTier === 'HIGH'
+    ).length;
+  }
+
+  getDeliveredCount(): number {
+    return this.deliveredPacketIds.size;
+  }
+
   getSnapshot(): QueuedMessage[] {
     this.sortQueue();
     return this.items.map((i) => ({
@@ -189,7 +213,65 @@ export class ValueFirstPriorityQueue {
     }));
   }
 
+  /**
+   * Persists unsent emergency/telemetry queue locally in browser storage so outages
+   * or disconnects never discard emergency packets.
+   */
+  saveToLocalStorage(storageKey = 'shortwindow_local_queue'): void {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return;
+      const serializable = this.items.map((i) => ({
+        ...i,
+        sentLayers: Array.from(i.sentLayers),
+        ackedLayers: Array.from(i.ackedLayers),
+      }));
+      window.localStorage.setItem(storageKey, JSON.stringify(serializable));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  loadFromLocalStorage(storageKey = 'shortwindow_local_queue'): number {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return 0;
+      const raw = window.localStorage.getItem(storageKey);
+      if (!raw) return 0;
+      const parsed = JSON.parse(raw) as Array<{
+        id: string;
+        packetId: string;
+        situationKey: string;
+        deviceId: number;
+        counter: number;
+        eventCode: EventCode;
+        priority: number;
+        priorityTier: PriorityTier;
+        createdAt: number;
+        message: TelemetryMessageInput;
+        requiredLayers: LayerNumber[];
+        sentLayers: LayerNumber[];
+        ackedLayers: LayerNumber[];
+      }>;
+      this.items = parsed.map((p) => ({
+        ...p,
+        // On restore, mark any unacked layers unsent so they retry on next window
+        sentLayers: new Set(p.ackedLayers),
+        ackedLayers: new Set(p.ackedLayers),
+      }));
+      this.sortQueue();
+      return this.items.length;
+    } catch {
+      return 0;
+    }
+  }
+
   clear(): void {
     this.items = [];
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.removeItem('shortwindow_local_queue');
+      }
+    } catch {
+      // Ignore
+    }
   }
 }

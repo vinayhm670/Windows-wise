@@ -15,11 +15,55 @@ export type BatteryLevel = 0 | 1 | 2; // 0 = ok, 1 = low, 2 = critical
 
 export type SeverityLevel = 'normal' | 'watch' | 'warning' | 'critical' | 'fault' | 'silent';
 
+export type PriorityTier = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
+
+export type DisasterType =
+  | 'flood'
+  | 'earthquake'
+  | 'landslide'
+  | 'cyclone'
+  | 'forest_fire'
+  | 'tsunami'
+  | 'heavy_rain'
+  | 'drought'
+  | 'extreme_temp'
+  | 'environmental';
+
+export type SensorSourceKind = 'simulated' | 'hardware';
+
+export interface HistoricalReadingPoint {
+  value: number;
+  timestamp: number;
+  status: 'normal' | 'early_warning' | 'danger';
+}
+
+export interface DisasterSensorDefinition {
+  deviceId: number;
+  disasterType: DisasterType;
+  title: string;
+  locationName: string;
+  latitude: number;
+  longitude: number;
+  mapX: number; // 0..100 SVG map percentage
+  mapY: number; // 0..100 SVG map percentage
+  unit: string;
+  valueScale: number; // Multiplier to pack decimals into uint16 (e.g., 10 for 5.4 M -> 54)
+  thresholdMode: 'above' | 'below';
+  normalRangeText: string;
+  earlyWarningThreshold: number;
+  dangerThreshold: number;
+  baselineValue: number;
+  stepIncrement: number;
+  defaultSourceKind: SensorSourceKind;
+  scenario: ScenarioGroup;
+}
+
 export interface EventDefinition {
   code: EventCode;
   name: string;
   label: string;
   priority: number;
+  priorityTier: PriorityTier;
   scenario: ScenarioGroup;
   severity: Exclude<SeverityLevel, 'silent'>;
   isCancel: boolean;
@@ -172,6 +216,12 @@ export interface DecisionLogEntry {
 
 export interface DeviceStatusSnapshot {
   deviceId: number;
+  packetId?: string;
+  disasterType?: DisasterType;
+  disasterTitle?: string;
+  locationName?: string;
+  unit?: string;
+  sourceKind?: SensorSourceKind;
   scenario: ScenarioGroup;
   eventCode: EventCode | null;
   eventLabel: string;
@@ -196,13 +246,15 @@ export interface DeviceStatusSnapshot {
     2: boolean;
     3: boolean;
   };
-  // Water / Air state
+  // Water / Air / Disaster sensor state
   band: WaterAirBand | null;
   value: number | null;
+  displayValue?: number | null;
   ratePer10Min: number | null;
   batteryPercent: number | null;
   confirmed: boolean | null;
   minutesSinceStart: number | null;
+  history?: HistoricalReadingPoint[];
   // SOS state
   latitude: number | null; // Coarse or combined coarse+fine when Layer 3 arrives
   longitude: number | null;
@@ -253,6 +305,8 @@ export interface RoomDashboardState {
     totalFramesRejected: number;
     totalDuplicatesIgnored: number;
     totalAcksSent: number;
+    deliveredAlertsCount?: number;
+    readingsReceivedCount?: number;
   };
 }
 

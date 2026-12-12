@@ -1,5 +1,6 @@
 import { WebSocket } from 'ws';
 import { DecisionAgent } from './decisionAgent.js';
+import type { DisasterStorage } from './storage.js';
 import type { RoomDashboardState } from '../shared/types.js';
 
 export type WsRole = 'sender' | 'receiver' | 'solo';
@@ -24,6 +25,11 @@ export interface RoomEntry {
  */
 export class RoomManager {
   private rooms = new Map<string, RoomEntry>();
+  private storage?: DisasterStorage;
+
+  constructor(storage?: DisasterStorage) {
+    this.storage = storage;
+  }
 
   getOrCreateRoom(roomCode: string): RoomEntry {
     const normalized = (roomCode || 'DEMO').trim().toUpperCase() || 'DEMO';
@@ -31,7 +37,7 @@ export class RoomManager {
     if (!entry) {
       entry = {
         code: normalized,
-        agent: new DecisionAgent(normalized),
+        agent: new DecisionAgent(normalized, 15_000, this.storage),
         peers: new Set(),
       };
       this.rooms.set(normalized, entry);

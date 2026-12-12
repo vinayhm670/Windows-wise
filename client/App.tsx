@@ -1,9 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { AckFrame, ClientRole, RoomDashboardState } from '../shared/types.js';
 import { ComparisonView } from './components/ComparisonView.js';
+import { DisasterDashboard } from './components/DisasterDashboard.js';
 import { ReceiverView } from './components/ReceiverView.js';
 import { RolePicker } from './components/RolePicker.js';
-import { SenderView } from './components/SenderView.js';
+import { SenderView, type SenderExternalControls } from './components/SenderView.js';
+import {
+  createInitialDisasterStates,
+  type LocalSensorState,
+} from './protocol/disasterEngine.js';
 import {
   ShortWindowWsClient,
   type RoomMetaInfo,
@@ -13,7 +18,7 @@ import {
 export const App: React.FC = () => {
   const [role, setRole] = useState<ClientRole>('picker');
   const [room, setRoom] = useState<string>('DEMO');
-  const [activeTab, setActiveTab] = useState<'live' | 'comparison'>('live');
+  const [activeTab, setActiveTab] = useState<'live' | 'disaster' | 'comparison'>('live');
 
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>('disconnected');
   const [roomMeta, setRoomMeta] = useState<RoomMetaInfo>({
@@ -31,7 +36,16 @@ export const App: React.FC = () => {
     remainingMs: 0,
   });
 
+  // Multi-disaster local intelligence state shared cleanly between Live System and Disaster Dashboard
+  const [networkOnline, setNetworkOnline] = useState<boolean>(true);
+  const [localSensors, setLocalSensors] = useState<Record<number, LocalSensorState>>(() =>
+    createInitialDisasterStates()
+  );
+  const [pendingEmergencyPackets, setPendingEmergencyPackets] = useState<number>(0);
+  const [deliveredBySenderCount, setDeliveredBySenderCount] = useState<number>(0);
+
   const wsClientRef = useRef<ShortWindowWsClient | null>(null);
+  const senderExternalRef = useRef<SenderExternalControls | null>(null);
 
   useEffect(() => {
     if (role === 'picker') {
@@ -76,6 +90,36 @@ export const App: React.FC = () => {
     setWindowBanner({ open, remainingMs });
   }, []);
 
+  const handleUpdateLocalSensor = useCallback((deviceId: number, nextState: LocalSensorState) => {
+    setLocalSensors((prev) => ({
+      ...prev,
+      [deviceId]: nextState,
+    }));
+  }, []);
+
+  const handleToggleSourceKind = useCallback((deviceId: number) => {
+    setLocalSensors((prev) => {
+      const existing = prev[deviceId];
+      if (!existing) return prev;
+      return {
+        ...prev,
+        [deviceId]: {
+          ...existing,
+          sourceKind: existing.sourceKind === 'simulated' ? 'hardware' : 'simulated',
+        },
+      };
+    });
+  }, []);
+
+  const handleQueueStatsChange = useCallback((pending: number, delivered: number) => {
+    setPendingEmergencyPackets(pending);
+    setDeliveredBySenderCount(delivered);
+  }, []);
+
+  const registerExternalControls = useCallback((controls: SenderExternalControls) => {
+    senderExternalRef.current = controls;
+  }, []);
+
   if (role === 'picker') {
     return (
       <div className="app-shell">
@@ -103,7 +147,7 @@ export const App: React.FC = () => {
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-brand">
-          <span className="topbar-title">ShortWindow</span>
+          <span className="topbar-title">FLOODGUARD 360 • ShortWindow</span>
           <span className="pill info">{roleLabel}</span>
           <span className="pill">Room: {roomMeta.room}</span>
         </div>
@@ -118,10 +162,12 @@ export const App: React.FC = () => {
               : `Waiting for peer (${roomMeta.senders}S / ${roomMeta.receivers}R)`}
           </span>
           {(role === 'sender' || role === 'solo') && (
-            <span className={`pill ${windowBanner.open ? 'ok' : ''}`}>
-              {windowBanner.open
-                ? `Window OPEN (${(windowBanner.remainingMs / 1000).toFixed(1)}s)`
-                : 'Window CLOSED'}
+            <span className={`pill ${!networkOnline ? 'bad' : windowBanner.open ? 'ok' : ''}`}>
+              {!networkOnline
+                ? 'Network OFFLINE (Local)'
+                : windowBanner.open
+                  ? `Window OPEN (${(windowBanner.remainingMs / 1000).toFixed(1)}s)`
+                  : 'Window CLOSED'}
             </span>
           )}
         </div>
@@ -132,6 +178,12 @@ export const App: React.FC = () => {
             onClick={() => setActiveTab('live')}
           >
             Live System
+          </button>
+          <button
+            className={`btn btn-sm ${activeTab === 'disaster' ? 'btn-primary' : ''}`}
+            onClick={() => setActiveTab('disaster')}
+          >
+            Disaster Dashboard &amp; Map
           </button>
           <button
             className={`btn btn-sm ${activeTab === 'comparison' ? 'btn-primary' : ''}`}
@@ -148,6 +200,23 @@ export const App: React.FC = () => {
       <main className="main-container">
         {activeTab === 'comparison' && <ComparisonView />}
 
+        {activeTab === 'disaster' && (
+          <DisasterDashboard
+            role={role}
+            networkOnline={networkOnline}
+            localSensors={localSensors}
+            dashboard={dashboard}
+            pendingEmergencyPackets={pendingEmergencyPackets}
+            deliveredBySenderCount={deliveredBySenderCount}
+            onToggleSourceKind={role !== 'receiver' ? handleToggleSourceKind : undefined}
+            onInjectDisasterTest={
+              role !== 'receiver'
+                ? (devId, val) => senderExternalRef.current?.injectDisasterReading(devId, val)
+                : undefined
+            }
+          />
+        )}
+
         <div style={{ display: activeTab === 'live' ? undefined : 'none' }}>
           {role === 'sender' ? (
             <SenderView
@@ -155,6 +224,13 @@ export const App: React.FC = () => {
               paired={roomMeta.paired}
               room={roomMeta.room}
               highestCounters={roomMeta.highestCounters}
+              networkOnline={networkOnline}
+              onChangeNetworkOnline={setNetworkOnline}
+              localSensors={localSensors}
+              onUpdateLocalSensor={handleUpdateLocalSensor}
+              onToggleSourceKind={handleToggleSourceKind}
+              onQueueStatsChange={handleQueueStatsChange}
+              registerExternalControls={registerExternalControls}
               sendBinary={sendBinary}
               sendControl={sendControl}
               ackFeed={ackFeed}
@@ -175,6 +251,13 @@ export const App: React.FC = () => {
                 paired={roomMeta.paired}
                 room={roomMeta.room}
                 highestCounters={roomMeta.highestCounters}
+                networkOnline={networkOnline}
+                onChangeNetworkOnline={setNetworkOnline}
+                localSensors={localSensors}
+                onUpdateLocalSensor={handleUpdateLocalSensor}
+                onToggleSourceKind={handleToggleSourceKind}
+                onQueueStatsChange={handleQueueStatsChange}
+                registerExternalControls={registerExternalControls}
                 sendBinary={sendBinary}
                 sendControl={sendControl}
                 ackFeed={ackFeed}

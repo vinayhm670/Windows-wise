@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   encodeLayerWithDebug,
   layerSizes,
@@ -8,6 +8,7 @@ import {
   EVENT_CODEBOOK,
   lookupAck,
 } from '../../shared/codebook.js';
+import { DISASTER_SENSORS } from '../../shared/disasters.js';
 import type {
   AckFrame,
   AccuracyBand,
@@ -17,6 +18,10 @@ import type {
   LayerNumber,
   TelemetryMessageInput,
 } from '../../shared/types.js';
+import {
+  applyLocalDisasterReading,
+  type LocalSensorState,
+} from '../protocol/disasterEngine.js';
 import {
   DEFAULT_FLOOD_CONFIG,
   createFloodMonitorState,
@@ -30,11 +35,22 @@ import { WindowStreamStepper } from '../protocol/windowGate.js';
 import { BitInspector } from './BitInspector.js';
 import { DemoScriptBar } from './DemoScriptBar.js';
 
+export interface SenderExternalControls {
+  injectDisasterReading: (deviceId: number, value: number) => void;
+}
+
 interface SenderViewProps {
   connected: boolean;
   paired: boolean;
   room: string;
   highestCounters?: Record<number, number>;
+  networkOnline: boolean;
+  onChangeNetworkOnline: (online: boolean) => void;
+  localSensors: Record<number, LocalSensorState>;
+  onUpdateLocalSensor: (deviceId: number, nextState: LocalSensorState) => void;
+  onToggleSourceKind: (deviceId: number) => void;
+  onQueueStatsChange?: (pendingEmergency: number, deliveredCount: number) => void;
+  registerExternalControls?: (controls: SenderExternalControls) => void;
   sendBinary: (bytes: Uint8Array) => boolean;
   sendControl: (payload: Record<string, unknown>) => boolean;
   ackFeed: { seq: number; ack: AckFrame }[];
@@ -44,10 +60,28 @@ interface SenderViewProps {
 
 const MONSOON_SCRIPT_RAIN = [15, 25, 45, 65, 85, 95, 95, 80, 50, 20, 10, 5, 5, 5];
 
+function getFloodIntensityDescription(level: number): string {
+  if (level <= 10) return 'Baseline Calm Water';
+  if (level === 11) return 'Slightly Elevated (Normal)';
+  if (level === 12) return 'Upper Normal Limit (Watch)';
+  if (level === 13) return 'Critical Surge — Danger Threshold Crossed';
+  if (level === 14) return 'Severe Flash Overflow';
+  if (level === 15) return 'Extreme Flood Surge';
+  if (level === 16) return 'Major Flood Inundation';
+  return 'Catastrophic Peak Severity';
+}
+
 export const SenderView: React.FC<SenderViewProps> = ({
   connected,
   paired,
   highestCounters,
+  networkOnline,
+  onChangeNetworkOnline,
+  localSensors,
+  onUpdateLocalSensor,
+  onToggleSourceKind,
+  onQueueStatsChange,
+  registerExternalControls,
   sendBinary,
   sendControl,
   ackFeed,
@@ -55,10 +89,19 @@ export const SenderView: React.FC<SenderViewProps> = ({
   onWindowStateChange,
 }) => {
   const [mode, setMode] = useState<'flood' | 'sos'>('flood');
+  const [floodModeVariant, setFloodModeVariant] = useState<'progressive' | 'rain_physics'>('progressive');
   const [floodDeviceId, setFloodDeviceId] = useState<number>(DEVICE_ID_RANGES.water.demoDefault);
   const [sosDeviceId, setSosDeviceId] = useState<number>(DEVICE_ID_RANGES.sos.demoDefault);
 
-  // Flood simulator state
+  // Continuous progressive flood simulation (10 -> 11 -> 12 -> 13 -> 14 -> 15 -> 16 -> 17)
+  const [progRunning, setProgRunning] = useState<boolean>(true);
+  const [progIntervalMs, setProgIntervalMs] = useState<number>(1500);
+  const [manualFloodInput, setManualFloodInput] = useState<string>('13');
+  const [scenarioStatus, setScenarioStatus] = useState<string | null>(null);
+  const [lastAckedFloodPacketId, setLastAckedFloodPacketId] = useState<string | null>(null);
+  const scenarioTimerRef = useRef<number | null>(null);
+
+  // Rain & Monsoon physics simulator state (preserved existing feature)
   const [rainIntensity, setRainIntensity] = useState<number>(10);
   const [heartbeatEnabled, setHeartbeatEnabled] = useState<boolean>(true);
   const [monsoonRunning, setMonsoonRunning] = useState<boolean>(false);
@@ -93,7 +136,10 @@ export const SenderView: React.FC<SenderViewProps> = ({
   const previousSentFrameRef = useRef<Uint8Array | null>(null);
   const inspectorRef = useRef<HTMLDivElement | null>(null);
 
-  const [queueSnapshot, setQueueSnapshot] = useState<QueuedMessage[]>([]);
+  const [queueSnapshot, setQueueSnapshot] = useState<QueuedMessage[]>(() => {
+    queueRef.current.loadFromLocalStorage();
+    return queueRef.current.getSnapshot();
+  });
   const [windowDurationSec, setWindowDurationSec] = useState<number>(3.0);
   const [linkSpeedBps, setLinkSpeedBps] = useState<number>(40);
   const [autoRandomWindows, setAutoRandomWindows] = useState<boolean>(true);
@@ -101,11 +147,17 @@ export const SenderView: React.FC<SenderViewProps> = ({
   const [windowRemainingMs, setWindowRemainingMs] = useState<number>(0);
   const [missedWindowsLeft, setMissedWindowsLeft] = useState<number>(0);
   const [corruptNextLayer, setCorruptNextLayer] = useState<boolean>(false);
+  const [selectedDisasterId, setSelectedDisasterId] = useState<number>(102);
 
   const corruptFlagRef = useRef<boolean>(false);
   corruptFlagRef.current = corruptNextLayer;
   const missedWindowsRef = useRef<number>(0);
   missedWindowsRef.current = missedWindowsLeft;
+  const networkOnlineRef = useRef<boolean>(networkOnline);
+  networkOnlineRef.current = networkOnline;
+  const localSensorsRef = useRef<Record<number, LocalSensorState>>(localSensors);
+  localSensorsRef.current = localSensors;
+
   const windowOpenRef = useRef<boolean>(false);
   const activeWindowIdRef = useRef<string | null>(null);
   const windowEndAtRef = useRef<number>(0);
@@ -116,17 +168,21 @@ export const SenderView: React.FC<SenderViewProps> = ({
   >({});
   const [txEvents, setTxEvents] = useState<string[]>([]);
 
-  const pushTxEvent = (text: string) => {
+  const pushTxEvent = useCallback((text: string) => {
     const time = new Date().toLocaleTimeString();
-    setTxEvents((prev) => [`[${time}] ${text}`, ...prev].slice(0, 30));
-  };
+    setTxEvents((prev) => [`[${time}] ${text}`, ...prev].slice(0, 40));
+  }, []);
 
-  const refreshQueueSnapshot = () => {
+  const refreshQueueSnapshot = useCallback(() => {
+    queueRef.current.saveToLocalStorage();
     setQueueSnapshot(queueRef.current.getSnapshot());
-  };
+    onQueueStatsChange?.(
+      queueRef.current.getPendingEmergencyCount(),
+      queueRef.current.getDeliveredCount()
+    );
+  }, [onQueueStatsChange]);
 
   // Keep sender counter strictly above any prior session counter on the backend
-  // so refreshing the Sender browser never triggers false replay rejections.
   useEffect(() => {
     if (!highestCounters) return;
     const maxSeen = Math.max(0, ...Object.values(highestCounters));
@@ -135,14 +191,17 @@ export const SenderView: React.FC<SenderViewProps> = ({
     }
   }, [highestCounters]);
 
-  // Register device IDs on the server whenever connected or edited
+  // Register all 10 disaster sensor IDs + SOS device on the server
   useEffect(() => {
     if (!connected) return;
+    for (const s of DISASTER_SENSORS) {
+      sendControl({ type: 'register_device', deviceId: s.deviceId });
+    }
     sendControl({ type: 'register_device', deviceId: floodDeviceId });
     sendControl({ type: 'register_device', deviceId: sosDeviceId });
   }, [connected, floodDeviceId, sosDeviceId, sendControl]);
 
-  // Apply every incoming binary ACK in exact sequence -> update priority queue
+  // Apply every incoming binary ACK in sequence -> update priority queue
   useEffect(() => {
     if (ackFeed.length === 0) return;
     let changed = false;
@@ -158,8 +217,11 @@ export const SenderView: React.FC<SenderViewProps> = ({
           ack.counter,
           ack.layerNumber as LayerNumber
         );
+        if (ack.deviceId === 101 && !queueRef.current.getSnapshot().some((q) => q.deviceId === 101 && q.counter === ack.counter)) {
+          setLastAckedFloodPacketId(`${ack.deviceId}-${ack.counter}`);
+        }
         pushTxEvent(
-          `ACK ${ack.ackCode} (${ackDef?.label ?? ''}) for device ${ack.deviceId} #${ack.counter}`
+          `ACK ${ack.ackCode} (${ackDef?.label ?? ''}) for pkt ${ack.deviceId}-${ack.counter}`
         );
       } else if (ack.ackCode === 6) {
         queueRef.current.acknowledgeLayer(
@@ -168,7 +230,7 @@ export const SenderView: React.FC<SenderViewProps> = ({
           ack.layerNumber as LayerNumber
         );
         pushTxEvent(
-          `ACK 6 (Duplicate/replay ignored) for device ${ack.deviceId} #${ack.counter} L${ack.layerNumber}`
+          `ACK 6 (Duplicate/replay ignored) for pkt ${ack.deviceId}-${ack.counter} L${ack.layerNumber}`
         );
       } else if (ack.ackCode === 4 || ack.ackCode === 5) {
         if (ack.layerNumber >= 1 && ack.layerNumber <= 3) {
@@ -179,45 +241,92 @@ export const SenderView: React.FC<SenderViewProps> = ({
           );
         }
         pushTxEvent(
-          `ACK ${ack.ackCode} (${ackDef?.label ?? ''}) — queued L${ack.layerNumber} #${ack.counter} for retry`
+          `ACK ${ack.ackCode} (${ackDef?.label ?? ''}) — queued L${ack.layerNumber} pkt ${ack.deviceId}-${ack.counter} for retry`
         );
       }
     }
     if (changed) {
       refreshQueueSnapshot();
     }
-  }, [ackFeed]);
+  }, [ackFeed, pushTxEvent, refreshQueueSnapshot]);
 
-  const enqueueMessage = (msg: TelemetryMessageInput, overrideLowBattery?: boolean) => {
-    const useLowBat = overrideLowBattery ?? lowBatteryMode;
-    const res = queueRef.current.enqueue(msg, { lowBatteryMode: useLowBat });
-    setLatestMessage(msg);
-    const reqLayers = res.item?.requiredLayers ?? [1];
-    const arts: Partial<Record<LayerNumber, EncodedLayerArtifact>> = {};
-    for (const l of reqLayers) {
-      arts[l] = encodeLayerWithDebug(msg, l);
-    }
-    setLatestArtifacts(arts);
+  const enqueueMessage = useCallback(
+    (msg: TelemetryMessageInput, overrideLowBattery?: boolean) => {
+      const useLowBat = overrideLowBattery ?? lowBatteryMode;
+      const res = queueRef.current.enqueue(msg, { lowBatteryMode: useLowBat });
+      setLatestMessage(msg);
+      const reqLayers = res.item?.requiredLayers ?? [1];
+      const arts: Partial<Record<LayerNumber, EncodedLayerArtifact>> = {};
+      for (const l of reqLayers) {
+        arts[l] = encodeLayerWithDebug(msg, l);
+      }
+      setLatestArtifacts(arts);
 
-    if (res.skippedHeartbeat) {
-      pushTxEvent(
-        `Heartbeat (10) held off because unsent emergency for device ${msg.deviceId} is already queued`
-      );
-    } else if (res.replacedPrevious) {
-      pushTxEvent(
-        `Queued ${EVENT_CODEBOOK[msg.eventCode].label} (#${msg.counter}) — replaced older unsent message of same situation`
-      );
-    } else {
-      pushTxEvent(
-        `Queued ${EVENT_CODEBOOK[msg.eventCode].label} (#${msg.counter}, priority ${EVENT_CODEBOOK[msg.eventCode].priority})`
-      );
-    }
-    refreshQueueSnapshot();
-  };
+      const evDef = EVENT_CODEBOOK[msg.eventCode];
+      if (res.skippedHeartbeat) {
+        pushTxEvent(
+          `Routine reading held back so unsent ${res.item?.priorityTier ?? 'emergency'} pkt ${res.item?.packetId} goes first`
+        );
+      } else if (res.replacedPrevious) {
+        pushTxEvent(
+          `Queued [${evDef.priorityTier}] ${evDef.label} (pkt ${msg.deviceId}-${msg.counter}) — replaced superseded reading`
+        );
+      } else {
+        pushTxEvent(
+          `Queued [${evDef.priorityTier}] ${evDef.label} (pkt ${msg.deviceId}-${msg.counter})`
+        );
+      }
+      refreshQueueSnapshot();
+    },
+    [lowBatteryMode, pushTxEvent, refreshQueueSnapshot]
+  );
 
-  // Automatic Flood Gauge reading loop (every 2.2 seconds when heartbeat is active)
+  // Inject/update reading on ANY of the 10 disaster sensors (works online AND offline!)
+  const injectDisasterReading = useCallback(
+    (deviceId: number, value: number, networkOverride?: boolean) => {
+      const current = localSensorsRef.current[deviceId];
+      if (!current) return;
+      const netOk = networkOverride ?? networkOnlineRef.current;
+      simMinuteRef.current += 1;
+      const counter = counterRef.current++;
+      const res = applyLocalDisasterReading(current, value, {
+        networkOnline: netOk,
+        counter,
+        minutesSinceStart: simMinuteRef.current,
+        batteryPercent,
+      });
+      onUpdateLocalSensor(deviceId, res.nextState);
+      if (res.alertTriggered) {
+        pushTxEvent(`LOCAL INTELLIGENCE: ${res.nextState.lastReason}`);
+      }
+      enqueueMessage(res.telemetry);
+    },
+    [batteryPercent, enqueueMessage, onUpdateLocalSensor, pushTxEvent]
+  );
+
   useEffect(() => {
-    if (mode !== 'flood' || !heartbeatEnabled) return;
+    registerExternalControls?.({ injectDisasterReading });
+  }, [registerExternalControls, injectDisasterReading]);
+
+  // Continuous Progressive Flood Sensor Loop (10 -> 11 -> 12 -> 13 -> 14 -> 15 -> 16 -> 17)
+  // Runs INDEPENDENTLY of network availability!
+  useEffect(() => {
+    if (mode !== 'flood' || floodModeVariant !== 'progressive' || !progRunning) return;
+
+    const timer = window.setInterval(() => {
+      const floodState = localSensorsRef.current[101];
+      if (!floodState) return;
+      if (floodState.currentValue >= 17) return;
+      const nextVal = floodState.currentValue + 1;
+      injectDisasterReading(101, nextVal);
+    }, progIntervalMs);
+
+    return () => window.clearInterval(timer);
+  }, [mode, floodModeVariant, progRunning, progIntervalMs, injectDisasterReading]);
+
+  // Rain & Monsoon Physics Flood Loop (existing feature preserved)
+  useEffect(() => {
+    if (mode !== 'flood' || floodModeVariant !== 'rain_physics' || !heartbeatEnabled) return;
 
     const timer = window.setInterval(() => {
       let currentRain = rainIntensity;
@@ -269,33 +378,71 @@ export const SenderView: React.FC<SenderViewProps> = ({
     }, 2200);
 
     return () => window.clearInterval(timer);
-  }, [mode, heartbeatEnabled, rainIntensity, monsoonRunning, floodDeviceId, batteryPercent, lowBatteryMode]);
+  }, [
+    mode,
+    floodModeVariant,
+    heartbeatEnabled,
+    rainIntensity,
+    monsoonRunning,
+    floodDeviceId,
+    batteryPercent,
+    enqueueMessage,
+  ]);
 
-  // Open transmission window helper (enforces missed-window injection & 40 B/s streaming)
-  const triggerOpenWindow = (durationSecOverride?: number) => {
-    if (windowOpenRef.current) return;
+  // Open transmission window helper (blocked during network interruption!)
+  const triggerOpenWindow = useCallback(
+    (durationSecOverride?: number) => {
+      if (windowOpenRef.current) return;
 
-    if (missedWindowsRef.current > 0) {
-      setMissedWindowsLeft((n) => Math.max(0, n - 1));
+      if (!networkOnlineRef.current) {
+        pushTxEvent(
+          `Network interrupted — cannot open transmission window; ${queueRef.current.getSnapshot().length} packet(s) safely held locally`
+        );
+        return;
+      }
+
+      if (missedWindowsRef.current > 0) {
+        setMissedWindowsLeft((n) => Math.max(0, n - 1));
+        pushTxEvent(
+          `Window opportunity missed (simulated link blackout, ${missedWindowsRef.current - 1} remaining) — queue keeps holding highest-priority state`
+        );
+        return;
+      }
+
+      const durMs = Math.round((durationSecOverride ?? windowDurationSec) * 1000);
+      const winId = `w-${Date.now().toString(36)}`;
+      activeWindowIdRef.current = winId;
+      windowEndAtRef.current = Date.now() + durMs;
+      windowOpenRef.current = true;
+      setWindowOpen(true);
+      setWindowRemainingMs(durMs);
+      onWindowStateChange?.(true, durMs);
+
+      stepperRef.current.resetForNewWindow();
+      sendControl({ type: 'window_open', windowId: winId });
+      pushTxEvent(`Window ${winId} OPEN for ${(durMs / 1000).toFixed(1)} s @ ${linkSpeedBps} B/s`);
+    },
+    [windowDurationSec, linkSpeedBps, onWindowStateChange, sendControl, pushTxEvent]
+  );
+
+  // Immediately close open window if user drops the network mid-demo
+  useEffect(() => {
+    if (!networkOnline && windowOpenRef.current) {
+      const closeInfo = stepperRef.current.closeWindow(queueRef.current);
+      windowOpenRef.current = false;
+      setWindowOpen(false);
+      setWindowRemainingMs(0);
+      onWindowStateChange?.(false, 0);
+      if (activeWindowIdRef.current) {
+        sendControl({ type: 'window_close', windowId: activeWindowIdRef.current });
+        activeWindowIdRef.current = null;
+      }
       pushTxEvent(
-        `Window opportunity missed (simulated link blackout, ${missedWindowsRef.current - 1} remaining) — queue keeps holding highest-priority state`
+        `NETWORK DROPPED: window closed (${closeInfo.requeuedCount} unacked layers retained locally)`
       );
-      return;
+      refreshQueueSnapshot();
     }
-
-    const durMs = Math.round((durationSecOverride ?? windowDurationSec) * 1000);
-    const winId = `w-${Date.now().toString(36)}`;
-    activeWindowIdRef.current = winId;
-    windowEndAtRef.current = Date.now() + durMs;
-    windowOpenRef.current = true;
-    setWindowOpen(true);
-    setWindowRemainingMs(durMs);
-    onWindowStateChange?.(true, durMs);
-
-    stepperRef.current.resetForNewWindow();
-    sendControl({ type: 'window_open', windowId: winId });
-    pushTxEvent(`Window ${winId} OPEN for ${(durMs / 1000).toFixed(1)} s @ ${linkSpeedBps} B/s`);
-  };
+  }, [networkOnline, onWindowStateChange, sendControl, pushTxEvent, refreshQueueSnapshot]);
 
   // Byte streamer tick while window is open (every 50 ms)
   useEffect(() => {
@@ -351,7 +498,7 @@ export const SenderView: React.FC<SenderViewProps> = ({
         },
         onLayerFinished: (devId, counter, layer, byteLen) => {
           pushTxEvent(
-            `Sent complete L${layer} #${counter} (${byteLen} B) for device ${devId} — waiting for ACK`
+            `Sent complete L${layer} pkt ${devId}-${counter} (${byteLen} B) — waiting for receiver ACK`
           );
           refreshQueueSnapshot();
         },
@@ -359,7 +506,7 @@ export const SenderView: React.FC<SenderViewProps> = ({
     }, tickMs);
 
     return () => window.clearInterval(timer);
-  }, [linkSpeedBps, sendBinary, sendControl]);
+  }, [linkSpeedBps, sendBinary, sendControl, onWindowStateChange, pushTxEvent, refreshQueueSnapshot]);
 
   // Random unpredictable window openings when autoRandomWindows is enabled
   useEffect(() => {
@@ -371,7 +518,7 @@ export const SenderView: React.FC<SenderViewProps> = ({
       const delay = 1600 + Math.floor(Math.random() * 1800);
       timerId = window.setTimeout(() => {
         if (cancelled) return;
-        if (!windowOpenRef.current) {
+        if (!windowOpenRef.current && networkOnlineRef.current) {
           triggerOpenWindow();
         }
         scheduleNext();
@@ -383,7 +530,88 @@ export const SenderView: React.FC<SenderViewProps> = ({
       cancelled = true;
       window.clearTimeout(timerId);
     };
-  }, [autoRandomWindows, windowDurationSec, linkSpeedBps]);
+  }, [autoRandomWindows, triggerOpenWindow]);
+
+  // Ready-Made Scenario A & Scenario B runners (Section 6)
+  const stopScenarioRunner = () => {
+    if (scenarioTimerRef.current !== null) {
+      window.clearInterval(scenarioTimerRef.current);
+      scenarioTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => stopScenarioRunner(), []);
+
+  const runScenarioA = () => {
+    stopScenarioRunner();
+    setMode('flood');
+    setFloodModeVariant('progressive');
+    setProgRunning(false);
+    onChangeNetworkOnline(true);
+    networkOnlineRef.current = true;
+    setWindowDurationSec(3.0);
+    setAutoRandomWindows(true);
+
+    injectDisasterReading(101, 10, true);
+    setScenarioStatus('Scenario A running: Network ONLINE — 10–12 NORMAL → 13+ triggers DANGER – EXTREME SEVERITY');
+    let level = 10;
+    scenarioTimerRef.current = window.setInterval(() => {
+      level += 1;
+      injectDisasterReading(101, level, true);
+      if (level === 13) {
+        setScenarioStatus('Scenario A: Reading 13 reached -> DANGER – EXTREME SEVERITY queued & transmitting in 3 s window!');
+        window.setTimeout(() => triggerOpenWindow(3.0), 100);
+      }
+      if (level >= 17) {
+        stopScenarioRunner();
+      }
+    }, 1500);
+  };
+
+  const runScenarioB = () => {
+    stopScenarioRunner();
+    setMode('flood');
+    setFloodModeVariant('progressive');
+    setProgRunning(false);
+    onChangeNetworkOnline(true);
+    networkOnlineRef.current = true;
+    setWindowDurationSec(3.0);
+    setAutoRandomWindows(false);
+
+    // Queue a routine sensor reading so CRITICAL flood packet transmits BEFORE routine readings
+    injectDisasterReading(107, 10, true);
+    injectDisasterReading(101, 10, true);
+    setScenarioStatus('Scenario B: Online readings 10 → 11 → 12 (NORMAL)...');
+
+    let step = 0;
+    scenarioTimerRef.current = window.setInterval(() => {
+      step += 1;
+      if (step === 1) {
+        injectDisasterReading(101, 11, true);
+      } else if (step === 2) {
+        injectDisasterReading(101, 12, true);
+      } else if (step === 3) {
+        // Network suddenly disconnects after 12 -> Reading 13 triggers DANGER offline!
+        onChangeNetworkOnline(false);
+        networkOnlineRef.current = false;
+        injectDisasterReading(101, 13, false);
+        injectDisasterReading(107, 12, false);
+        setScenarioStatus('Scenario B: NETWORK DISCONNECTED! Reading 13 -> DANGER – EXTREME SEVERITY stored in CRITICAL queue!');
+      } else if (step >= 4 && step <= 7) {
+        const nextLevel = 10 + step; // 14, 15, 16, 17
+        injectDisasterReading(101, nextLevel, false);
+        setScenarioStatus(`Scenario B: Offline local monitoring continuing at ${nextLevel} (DANGER retained in CRITICAL queue)`);
+      } else if (step === 8) {
+        // Next 3-second network window opens -> CRITICAL danger packet goes BEFORE routine readings!
+        onChangeNetworkOnline(true);
+        networkOnlineRef.current = true;
+        setAutoRandomWindows(true);
+        triggerOpenWindow(3.0);
+        setScenarioStatus('Scenario B COMPLETE: 3s recovery window opened — CRITICAL Danger transmitted first & awaiting/receiving ACK!');
+        stopScenarioRunner();
+      }
+    }, 1400);
+  };
 
   const handleManualSos = (code: EventCode) => {
     setMode('sos');
@@ -411,6 +639,7 @@ export const SenderView: React.FC<SenderViewProps> = ({
   // Failure injections
   const injectSensorSpike = () => {
     setMode('flood');
+    setFloodModeVariant('rain_physics');
     const spikeLevel = waterCmRef.current + 115;
     simMinuteRef.current += 1;
     const res = evaluateFloodReading(
@@ -428,7 +657,7 @@ export const SenderView: React.FC<SenderViewProps> = ({
       scenario: 0,
       counter,
       replacesEarlier: false,
-      eventCode: res.decision.eventCode, // 90
+      eventCode: res.decision.eventCode,
       band: res.decision.band,
       value: res.decision.waterLevelCm,
       ratePer10Min: 0,
@@ -445,7 +674,7 @@ export const SenderView: React.FC<SenderViewProps> = ({
     }
     const replayBytes = previousSentFrameRef.current;
     stepperRef.current.enqueueRawReplay(replayBytes);
-    if (!windowOpenRef.current) {
+    if (!windowOpenRef.current && networkOnlineRef.current) {
       triggerOpenWindow(1.0);
     }
     pushTxEvent(
@@ -521,13 +750,46 @@ export const SenderView: React.FC<SenderViewProps> = ({
     }
   };
 
+  const floodSensor = localSensors[101];
+  const floodLevel = floodSensor?.currentValue ?? 10;
+  const selectedDisasterSensor =
+    localSensors[selectedDisasterId] ?? localSensors[102];
+
   const sizes = layerSizes(mode === 'sos' ? 2 : 0);
 
   return (
     <div>
+      {/* Ready-Made Demonstration Scenarios (Section 6) */}
+      <div className="scenario-bar">
+        <div className="card-header" style={{ marginBottom: 6 }}>
+          <strong style={{ fontSize: '0.94rem' }}>
+            Live Demonstration Scenarios (Network Interruption &amp; Progressive Flood)
+          </strong>
+          {scenarioStatus && <span className="pill info">{scenarioStatus}</span>}
+        </div>
+        <div className="flex-wrap">
+          <button className="btn btn-sm btn-success" onClick={runScenarioA}>
+            ▶ Scenario A: Normal Network (10→17)
+          </button>
+          <button className="btn btn-sm btn-warning" onClick={runScenarioB}>
+            ▶ Scenario B: Disconnect @ 12 → Danger @ 13–17 → 3s Recovery Window
+          </button>
+          <button
+            className={`btn btn-sm ${networkOnline ? 'btn-primary' : 'btn-danger'}`}
+            onClick={() => onChangeNetworkOnline(!networkOnline)}
+          >
+            {networkOnline
+              ? 'Simulate Network Interruption (Drop Link)'
+              : 'Restore Network Connection'}
+          </button>
+        </div>
+      </div>
+
       <DemoScriptBar
         onStepHeartbeat={() => {
           setMode('flood');
+          setFloodModeVariant('rain_physics');
+          onChangeNetworkOnline(true);
           setRainIntensity(10);
           setMonsoonRunning(false);
           setHeartbeatEnabled(true);
@@ -536,6 +798,8 @@ export const SenderView: React.FC<SenderViewProps> = ({
         }}
         onStepMonsoon={() => {
           setMode('flood');
+          setFloodModeVariant('rain_physics');
+          onChangeNetworkOnline(true);
           setHeartbeatEnabled(true);
           setWindowDurationSec(2.0);
           setAutoRandomWindows(true);
@@ -543,6 +807,7 @@ export const SenderView: React.FC<SenderViewProps> = ({
           setMonsoonRunning(true);
         }}
         onStepShortWindow={() => {
+          onChangeNetworkOnline(true);
           setWindowDurationSec(0.4);
           setAutoRandomWindows(false);
           if (windowOpenRef.current) {
@@ -556,12 +821,16 @@ export const SenderView: React.FC<SenderViewProps> = ({
         }}
         onStepStopHeartbeat={() => {
           setMode('flood');
+          setFloodModeVariant('rain_physics');
+          setProgRunning(false);
           setMonsoonRunning(false);
           setHeartbeatEnabled(false);
           pushTxEvent('Heartbeat stopped — watch Receiver mark gauge SILENT after timeout');
         }}
         onStepSosLost={() => {
           setMode('sos');
+          onChangeNetworkOnline(true);
+          networkOnlineRef.current = true;
           setWindowDurationSec(3.0);
           handleManualSos(30);
           if (!windowOpenRef.current) {
@@ -570,6 +839,8 @@ export const SenderView: React.FC<SenderViewProps> = ({
         }}
         onStepSosCancel={() => {
           setMode('sos');
+          onChangeNetworkOnline(true);
+          networkOnlineRef.current = true;
           handleManualSos(34);
           if (!windowOpenRef.current) {
             window.setTimeout(() => triggerOpenWindow(3.0), 100);
@@ -578,14 +849,16 @@ export const SenderView: React.FC<SenderViewProps> = ({
       />
 
       {/* Window Gate Status & Controls */}
-      <div className={`window-banner ${windowOpen ? 'open' : 'closed'}`}>
+      <div className={`window-banner ${!networkOnline ? 'closed' : windowOpen ? 'open' : 'closed'}`}>
         <div>
           <strong style={{ fontSize: '1rem' }}>
-            {windowOpen
-              ? `WINDOW OPEN (${(windowRemainingMs / 1000).toFixed(1)} s left)`
-              : missedWindowsLeft > 0
-                ? `LINK BLACKOUT (${missedWindowsLeft} missed windows left)`
-                : 'WINDOW CLOSED (queuing by value)'}
+            {!networkOnline
+              ? 'NETWORK INTERRUPTED (Sensor monitoring locally — emergencies queued!)'
+              : windowOpen
+                ? `WINDOW OPEN (${(windowRemainingMs / 1000).toFixed(1)} s left)`
+                : missedWindowsLeft > 0
+                  ? `LINK BLACKOUT (${missedWindowsLeft} missed windows left)`
+                  : 'WINDOW CLOSED (queuing by priority)'}
           </strong>
           <div className="muted">
             Simulated link: {linkSpeedBps} B/s • Window length: {windowDurationSec.toFixed(1)} s (
@@ -598,7 +871,7 @@ export const SenderView: React.FC<SenderViewProps> = ({
           <button
             className="btn btn-success btn-sm"
             onClick={() => triggerOpenWindow()}
-            disabled={windowOpen}
+            disabled={windowOpen || !networkOnline}
           >
             Open Window Now ({windowDurationSec.toFixed(1)} s)
           </button>
@@ -614,13 +887,13 @@ export const SenderView: React.FC<SenderViewProps> = ({
       {/* Window & Link Controls */}
       <div className="card">
         <div className="card-header">
-          <h3 className="card-title">Sender Window Gate &amp; Mode</h3>
+          <h3 className="card-title">Sender Mode &amp; 3-Second Window Simulator</h3>
           <div className="flex-wrap">
             <button
               className={`btn btn-sm ${mode === 'flood' ? 'btn-primary' : ''}`}
               onClick={() => setMode('flood')}
             >
-              Flood Mode (Automatic)
+              Disaster &amp; Flood Sensors
             </button>
             <button
               className={`btn btn-sm ${mode === 'sos' ? 'btn-danger' : ''}`}
@@ -648,7 +921,7 @@ export const SenderView: React.FC<SenderViewProps> = ({
             />
             <div className="flex-wrap" style={{ marginTop: 4 }}>
               <button className="btn btn-sm" onClick={() => setWindowDurationSec(3.0)}>
-                3.0 s (All 3 layers)
+                3.0 s (Standard window)
               </button>
               <button className="btn btn-sm" onClick={() => setWindowDurationSec(0.4)}>
                 0.4 s (Layer 1 only!)
@@ -682,116 +955,442 @@ export const SenderView: React.FC<SenderViewProps> = ({
 
       {/* Mode Specific Simulator */}
       {mode === 'flood' ? (
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">Flood Gauge Simulator (Automatic — No Alert Buttons)</h3>
-            <div className="flex-wrap">
-              <span className="muted">Gauge ID:</span>
-              <input
-                type="number"
-                className="input-inline mono"
-                style={{ width: 80 }}
-                min={1}
-                max={999}
-                value={floodDeviceId}
-                onChange={(e) => setFloodDeviceId(Number(e.target.value) || 101)}
-              />
+        <div>
+          <div className="card">
+            <div className="card-header">
+              <div>
+                <h3 className="card-title">
+                  Continuous Flood Sensor &amp; Local Interruption Intelligence
+                </h3>
+                <div className="muted">
+                  10–12 = NORMAL • 13–17 = DANGER – EXTREME SEVERITY (triggers regardless of network)
+                </div>
+              </div>
+              <div className="flex-wrap">
+                <button
+                  className={`btn btn-sm ${floodModeVariant === 'progressive' ? 'btn-primary' : ''}`}
+                  onClick={() => setFloodModeVariant('progressive')}
+                >
+                  Numerical Intensity (10–17)
+                </button>
+                <button
+                  className={`btn btn-sm ${floodModeVariant === 'rain_physics' ? 'btn-primary' : ''}`}
+                  onClick={() => setFloodModeVariant('rain_physics')}
+                >
+                  Rain &amp; Monsoon Physics
+                </button>
+              </div>
             </div>
+
+            {floodModeVariant === 'progressive' ? (
+              <div>
+                {/* Prominent Red Danger Alert at >= 13 even during network interruption */}
+                {floodLevel >= 13 && (
+                  <div className="danger-callout" role="alert">
+                    <div className="danger-callout-title">DANGER DETECTED</div>
+                    <div style={{ fontWeight: 800, fontSize: '1.05rem', marginTop: 2 }}>
+                      EXTREME SEVERITY
+                    </div>
+                    <div className="mono" style={{ fontSize: '1.05rem', fontWeight: 700, marginTop: 4 }}>
+                      SENSOR READING: {floodLevel}
+                    </div>
+                    <div style={{ fontSize: '0.84rem', marginTop: 4, opacity: 0.92 }}>
+                      {networkOnline
+                        ? 'CRITICAL emergency packet queued for SWBP transmission.'
+                        : 'Network disconnected — local intelligence generated CRITICAL emergency packet and retained it in pending queue.'}
+                    </div>
+                  </div>
+                )}
+
+                {/* Live Numerical Reading & Side-by-Side Metadata */}
+                <div className="grid-2" style={{ marginBottom: 12 }}>
+                  <div
+                    className="stat-box"
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      justifyContent: 'center',
+                      alignItems: 'center',
+                      padding: 18,
+                      borderColor: floodLevel >= 13 ? '#ef4444' : '#22c55e',
+                    }}
+                  >
+                    <div className="stat-label">Live Numerical Reading</div>
+                    <div
+                      style={{
+                        fontSize: '4rem',
+                        fontWeight: 900,
+                        lineHeight: 1.05,
+                        fontFamily: 'var(--mono)',
+                        color: floodLevel >= 13 ? '#f87171' : '#4ade80',
+                        margin: '6px 0',
+                      }}
+                    >
+                      {floodLevel}
+                    </div>
+                    <span
+                      className={`badge ${
+                        floodLevel >= 13 ? 'badge-critical' : 'badge-normal'
+                      }`}
+                    >
+                      {floodLevel >= 13 ? 'DANGER – EXTREME SEVERITY' : 'NORMAL'}
+                    </span>
+                  </div>
+
+                  <div className="stat-box" style={{ padding: 14 }}>
+                    <div className="stat-label" style={{ marginBottom: 8 }}>
+                      Sensor Telemetry Summary
+                    </div>
+                    <div style={{ fontSize: '0.88rem', display: 'grid', gap: 5 }}>
+                      <div>
+                        <strong>Sensor ID:</strong> <span className="mono">101</span> ({floodSensor?.definition.locationName})
+                      </div>
+                      <div>
+                        <strong>Current Numerical Reading:</strong>{' '}
+                        <span className="mono">{floodLevel}</span>
+                      </div>
+                      <div>
+                        <strong>Intensity Description:</strong>{' '}
+                        {getFloodIntensityDescription(floodLevel)}
+                      </div>
+                      <div>
+                        <strong>Current Severity:</strong>{' '}
+                        <span style={{ color: floodLevel >= 13 ? '#fca5a5' : '#86efac', fontWeight: 700 }}>
+                          {floodLevel >= 13 ? 'DANGER – EXTREME SEVERITY' : 'NORMAL'}
+                        </span>
+                      </div>
+                      <div>
+                        <strong>Network Connection Status:</strong>{' '}
+                        <span style={{ color: networkOnline ? '#86efac' : '#fde047', fontWeight: 700 }}>
+                          {networkOnline
+                            ? 'CONNECTED (Online)'
+                            : 'DISCONNECTED (Monitoring Locally)'}
+                        </span>
+                      </div>
+                      <div>
+                        <strong>Last Updated Time:</strong>{' '}
+                        <span className="mono">
+                          {floodSensor ? new Date(floodSensor.lastUpdatedAt).toLocaleTimeString() : '—'}
+                        </span>
+                      </div>
+                      <div>
+                        <strong>Transmission / ACK Status:</strong>{' '}
+                        {queueSnapshot.some((q) => q.deviceId === 101) ? (
+                          <span style={{ color: '#fde047', fontWeight: 700 }}>
+                            PENDING IN QUEUE (NOT YET ACKED)
+                          </span>
+                        ) : lastAckedFloodPacketId ? (
+                          <span style={{ color: '#38bdf8', fontWeight: 700 }}>
+                            DELIVERED &amp; ACKED ({lastAckedFloodPacketId})
+                          </span>
+                        ) : (
+                          <span className="muted">Waiting for receiver ACK</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Horizontal Numerical Intensity Scale: 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 */}
+                <div style={{ marginBottom: 12 }}>
+                  <div className="muted" style={{ marginBottom: 4 }}>
+                    Horizontal Numerical Intensity Scale (Green 10–12 NORMAL | Red 13–17 DANGER – EXTREME SEVERITY)
+                  </div>
+                  <div className="intensity-scale">
+                    {[10, 11, 12, 13, 14, 15, 16, 17].map((val) => {
+                      const isDanger = val >= 13;
+                      const isActive =
+                        floodLevel === val || (val === 17 && floodLevel > 17);
+                      return (
+                        <div
+                          key={val}
+                          className={`scale-cell ${isDanger ? 'danger' : 'normal'} ${
+                            isActive ? 'active' : ''
+                          }`}
+                        >
+                          <div>{val}</div>
+                          <div style={{ fontSize: '0.62rem', marginTop: 2 }}>
+                            {isDanger ? 'DANGER' : 'NORMAL'}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Simulation Controls & Manual Reading */}
+                <div className="grid-2" style={{ marginBottom: 8 }}>
+                  <div className="stat-box">
+                    <div className="stat-label">Simulation Controls</div>
+                    <div className="flex-wrap" style={{ marginTop: 6 }}>
+                      <button
+                        className={`btn btn-sm ${progRunning ? 'btn-warning' : 'btn-success'}`}
+                        onClick={() => setProgRunning((r) => !r)}
+                      >
+                        {progRunning ? 'Pause Simulation' : 'Start Sensor Simulation'}
+                      </button>
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => {
+                          stopScenarioRunner();
+                          setScenarioStatus(null);
+                          injectDisasterReading(101, 10);
+                        }}
+                      >
+                        Reset to 10
+                      </button>
+                    </div>
+                    <div className="muted" style={{ marginTop: 8 }}>
+                      Interval: <strong>{(progIntervalMs / 1000).toFixed(1)} s</strong>
+                      <input
+                        type="range"
+                        min={500}
+                        max={4000}
+                        step={250}
+                        value={progIntervalMs}
+                        onChange={(e) => setProgIntervalMs(Number(e.target.value))}
+                        style={{ width: '100%' }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="stat-box">
+                    <div className="stat-label">Manual Reading &amp; Source</div>
+                    <div className="flex-wrap" style={{ marginTop: 6 }}>
+                      <input
+                        type="number"
+                        className="input-inline mono"
+                        style={{ width: 78 }}
+                        value={manualFloodInput}
+                        onChange={(e) => setManualFloodInput(e.target.value)}
+                      />
+                      <button
+                        className="btn btn-sm btn-primary"
+                        onClick={() => {
+                          const val = Number(manualFloodInput);
+                          if (!Number.isNaN(val)) injectDisasterReading(101, val);
+                        }}
+                      >
+                        Apply Reading
+                      </button>
+                    </div>
+                    <div className="muted" style={{ marginTop: 8 }}>
+                      Source:{' '}
+                      <strong
+                        style={{ cursor: 'pointer', textDecoration: 'underline' }}
+                        onClick={() => onToggleSourceKind(101)}
+                      >
+                        {floodSensor?.sourceKind === 'hardware' ? 'REAL HARDWARE' : 'SIMULATED SENSOR'}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="muted">
+                  Local Intelligence: <strong>{floodSensor?.lastReason}</strong>
+                </div>
+              </div>
+            ) : (
+              <div>
+                <div className="card-header" style={{ paddingLeft: 0, paddingRight: 0 }}>
+                  <span className="muted">
+                    Rain-driven gauge physics with learned site baseline + 200 cm hard danger + 3-reading hysteresis
+                  </span>
+                  <div className="flex-wrap">
+                    <span className="muted">Gauge ID:</span>
+                    <input
+                      type="number"
+                      className="input-inline mono"
+                      style={{ width: 80 }}
+                      min={1}
+                      max={999}
+                      value={floodDeviceId}
+                      onChange={(e) => setFloodDeviceId(Number(e.target.value) || 101)}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid-2" style={{ marginBottom: 12 }}>
+                  <div>
+                    <label className="muted">
+                      Rain Intensity: <strong>{rainIntensity}%</strong>
+                    </label>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={rainIntensity}
+                      onChange={(e) => {
+                        setMonsoonRunning(false);
+                        setRainIntensity(Number(e.target.value));
+                      }}
+                      style={{ width: '100%' }}
+                    />
+                  </div>
+
+                  <div className="flex-wrap" style={{ alignItems: 'flex-end' }}>
+                    <button
+                      className={`btn btn-sm ${monsoonRunning ? 'btn-warning' : 'btn-primary'}`}
+                      onClick={() => {
+                        if (monsoonRunning) {
+                          setMonsoonRunning(false);
+                        } else {
+                          setHeartbeatEnabled(true);
+                          monsoonIdxRef.current = 0;
+                          setMonsoonRunning(true);
+                        }
+                      }}
+                    >
+                      {monsoonRunning ? 'Stop Monsoon Script' : 'Start Scripted Monsoon Run'}
+                    </button>
+
+                    <button
+                      className={`btn btn-sm ${heartbeatEnabled ? 'btn-success' : 'btn-danger'}`}
+                      onClick={() => setHeartbeatEnabled((v) => !v)}
+                    >
+                      Heartbeat: {heartbeatEnabled ? 'RUNNING' : 'STOPPED'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid-3">
+                  <div className="stat-box">
+                    <div className="stat-label">Water Level &amp; Rate</div>
+                    <div className="stat-value">
+                      {latestFloodDecision.waterLevelCm} cm{' '}
+                      <span className="muted">
+                        ({latestFloodDecision.ratePer10Min >= 0 ? '+' : ''}
+                        {latestFloodDecision.ratePer10Min} cm/10m)
+                      </span>
+                    </div>
+                    <div className="muted">
+                      Event {latestFloodDecision.eventCode}:{' '}
+                      {EVENT_CODEBOOK[latestFloodDecision.eventCode].label}
+                    </div>
+                  </div>
+
+                  <div className="stat-box">
+                    <div className="stat-label">Learned Baseline &amp; Thresholds</div>
+                    <div className="stat-value">{latestFloodDecision.learnedBaselineCm} cm base</div>
+                    <div className="muted">
+                      Watch {latestFloodDecision.watchThresholdCm} • Warn{' '}
+                      {latestFloodDecision.warningThresholdCm} • Crit{' '}
+                      {latestFloodDecision.criticalThresholdCm} (Hard 200)
+                    </div>
+                  </div>
+
+                  <div className="stat-box">
+                    <div className="stat-label">Hysteresis &amp; Confidence</div>
+                    <div className="stat-value">
+                      {latestFloodDecision.confirmed ? 'Confirmed (2nd+)' : '1st Reading'}
+                    </div>
+                    <div className="muted">
+                      Step-down hysteresis: {latestFloodDecision.consecutiveLowerCount}/
+                      {DEFAULT_FLOOD_CONFIG.hysteresisReadings} lower readings
+                    </div>
+                  </div>
+                </div>
+                <div className="muted" style={{ marginTop: 8 }}>
+                  Trigger note: {latestFloodDecision.reason}
+                </div>
+              </div>
+            )}
           </div>
 
-          <p className="muted" style={{ marginTop: 0 }}>
-            Presenter drives only the simulated rain environment; the gauge decides codes 10→11→12→13
-            automatically from its learned site baseline + hard danger ceiling (200 cm).
-          </p>
-
-          <div className="grid-2" style={{ marginBottom: 12 }}>
-            <div>
-              <label className="muted">
-                Rain Intensity: <strong>{rainIntensity}%</strong>
-              </label>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={rainIntensity}
-                onChange={(e) => {
-                  setMonsoonRunning(false);
-                  setRainIntensity(Number(e.target.value));
-                }}
-                style={{ width: '100%' }}
-              />
-            </div>
-
-            <div className="flex-wrap" style={{ alignItems: 'flex-end' }}>
+          {/* Multi-Calamity Quick Controls for Other 9 Natural Disasters */}
+          <div className="card">
+            <div className="card-header">
+              <h3 className="card-title">Multi-Calamity Sensor Trigger (All 10 Natural Disasters)</h3>
               <button
-                className={`btn btn-sm ${monsoonRunning ? 'btn-warning' : 'btn-primary'}`}
+                className="btn btn-sm"
                 onClick={() => {
-                  if (monsoonRunning) {
-                    setMonsoonRunning(false);
-                  } else {
-                    setHeartbeatEnabled(true);
-                    monsoonIdxRef.current = 0;
-                    setMonsoonRunning(true);
+                  for (const def of DISASTER_SENSORS) {
+                    if (def.deviceId === 101) continue;
+                    const cur = localSensorsRef.current[def.deviceId]?.currentValue ?? def.baselineValue;
+                    injectDisasterReading(def.deviceId, cur);
                   }
                 }}
               >
-                {monsoonRunning ? 'Stop Monsoon Script' : 'Start Scripted Monsoon Run'}
+                Pulse Routine Readings (9 Sensors)
               </button>
-
-              <button
-                className={`btn btn-sm ${heartbeatEnabled ? 'btn-success' : 'btn-danger'}`}
-                onClick={() => setHeartbeatEnabled((v) => !v)}
+            </div>
+            <div className="flex-wrap">
+              <select
+                className="input-inline"
+                value={selectedDisasterId}
+                onChange={(e) => setSelectedDisasterId(Number(e.target.value))}
               >
-                Heartbeat: {heartbeatEnabled ? 'RUNNING' : 'STOPPED'}
-              </button>
-            </div>
-          </div>
+                {DISASTER_SENSORS.map((s) => (
+                  <option key={s.deviceId} value={s.deviceId}>
+                    #{s.deviceId} — {s.title} ({s.unit})
+                  </option>
+                ))}
+              </select>
 
-          <div className="grid-3">
-            <div className="stat-box">
-              <div className="stat-label">Water Level &amp; Rate</div>
-              <div className="stat-value">
-                {latestFloodDecision.waterLevelCm} cm{' '}
-                <span className="muted">
-                  ({latestFloodDecision.ratePer10Min >= 0 ? '+' : ''}
-                  {latestFloodDecision.ratePer10Min} cm/10m)
-                </span>
-              </div>
-              <div className="muted">
-                Event {latestFloodDecision.eventCode}:{' '}
-                {EVENT_CODEBOOK[latestFloodDecision.eventCode].label}
-              </div>
+              {selectedDisasterSensor && (
+                <>
+                  <span className="pill">
+                    Current: {selectedDisasterSensor.currentValue} {selectedDisasterSensor.definition.unit}
+                  </span>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() =>
+                      injectDisasterReading(
+                        selectedDisasterSensor.definition.deviceId,
+                        Number(
+                          (
+                            selectedDisasterSensor.currentValue +
+                            selectedDisasterSensor.definition.stepIncrement
+                          ).toFixed(1)
+                        )
+                      )
+                    }
+                  >
+                    Step ({selectedDisasterSensor.definition.stepIncrement >= 0 ? '+' : ''}
+                    {selectedDisasterSensor.definition.stepIncrement})
+                  </button>
+                  <button
+                    className="btn btn-sm btn-warning"
+                    onClick={() =>
+                      injectDisasterReading(
+                        selectedDisasterSensor.definition.deviceId,
+                        selectedDisasterSensor.definition.earlyWarningThreshold
+                      )
+                    }
+                  >
+                    Trigger Warning ({selectedDisasterSensor.definition.earlyWarningThreshold})
+                  </button>
+                  <button
+                    className="btn btn-sm btn-danger"
+                    onClick={() =>
+                      injectDisasterReading(
+                        selectedDisasterSensor.definition.deviceId,
+                        selectedDisasterSensor.definition.dangerThreshold
+                      )
+                    }
+                  >
+                    Trigger Danger ({selectedDisasterSensor.definition.dangerThreshold})
+                  </button>
+                  <button
+                    className="btn btn-sm btn-success"
+                    onClick={() =>
+                      injectDisasterReading(
+                        selectedDisasterSensor.definition.deviceId,
+                        selectedDisasterSensor.definition.baselineValue
+                      )
+                    }
+                  >
+                    Reset Normal
+                  </button>
+                </>
+              )}
             </div>
-
-            <div className="stat-box">
-              <div className="stat-label">Learned Baseline &amp; Thresholds</div>
-              <div className="stat-value">{latestFloodDecision.learnedBaselineCm} cm base</div>
-              <div className="muted">
-                Watch {latestFloodDecision.watchThresholdCm} • Warn{' '}
-                {latestFloodDecision.warningThresholdCm} • Crit{' '}
-                {latestFloodDecision.criticalThresholdCm} (Hard 200)
-              </div>
-            </div>
-
-            <div className="stat-box">
-              <div className="stat-label">Hysteresis &amp; Confidence</div>
-              <div className="stat-value">
-                {latestFloodDecision.confirmed ? 'Confirmed (2nd+)' : '1st Reading'}
-              </div>
-              <div className="muted">
-                Step-down hysteresis: {latestFloodDecision.consecutiveLowerCount}/
-                {DEFAULT_FLOOD_CONFIG.hysteresisReadings} lower readings
-              </div>
-            </div>
-          </div>
-          <div className="muted" style={{ marginTop: 8 }}>
-            Trigger note: {latestFloodDecision.reason}
           </div>
         </div>
       ) : (
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">Personal SOS Device (Manual Trigger)</h3>
+            <h3 className="card-title">Personal SOS Device (Manual Trigger — Highest CRITICAL Priority)</h3>
             <div className="flex-wrap">
               <span className="muted">User Device ID:</span>
               <input
@@ -830,14 +1429,20 @@ export const SenderView: React.FC<SenderViewProps> = ({
           {queueSnapshot.some((q) => q.deviceId === sosDeviceId) && !windowOpen && (
             <div className="pill warn" style={{ marginBottom: 12 }}>
               SOS queued — waiting for next window{' '}
-              {!autoRandomWindows && '(Random Windows is OFF!)'}
-              <button
-                className="btn btn-sm btn-success"
-                style={{ marginLeft: 8 }}
-                onClick={() => triggerOpenWindow()}
-              >
-                Send Now (Open Window)
-              </button>
+              {!networkOnline
+                ? '(Network Interrupted!)'
+                : !autoRandomWindows
+                  ? '(Random Windows is OFF!)'
+                  : ''}
+              {networkOnline && (
+                <button
+                  className="btn btn-sm btn-success"
+                  style={{ marginLeft: 8 }}
+                  onClick={() => triggerOpenWindow()}
+                >
+                  Send Now (Open Window)
+                </button>
+              )}
             </div>
           )}
 
@@ -958,6 +1563,8 @@ export const SenderView: React.FC<SenderViewProps> = ({
             className="btn btn-sm"
             onClick={() => {
               setMode('flood');
+              setFloodModeVariant('rain_physics');
+              setProgRunning(false);
               setHeartbeatEnabled(false);
             }}
           >
@@ -972,6 +1579,8 @@ export const SenderView: React.FC<SenderViewProps> = ({
           <button
             className="btn btn-sm btn-warning"
             onClick={() => {
+              onChangeNetworkOnline(true);
+              networkOnlineRef.current = true;
               setWindowDurationSec(0.4);
               setAutoRandomWindows(false);
               if (windowOpenRef.current) {
@@ -990,20 +1599,34 @@ export const SenderView: React.FC<SenderViewProps> = ({
       <div className="two-col">
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">Value-First Queue ({queueSnapshot.length})</h3>
-            <span className="muted">Priority order, newer replaces same situation</span>
+            <h3 className="card-title">
+              SWBP Layer 2 &amp; 3 Queue ({queueSnapshot.length} pending)
+            </h3>
+            <span className="pill ok">
+              Delivered (ACKed): {queueRef.current.getDeliveredCount()}
+            </span>
           </div>
           {queueSnapshot.length === 0 ? (
-            <p className="muted">Queue clear — all required layers acknowledged.</p>
+            <p className="muted">Queue clear — all required layers acknowledged by Receiver.</p>
           ) : (
-            <div className="log-list" style={{ maxHeight: 210 }}>
+            <div className="log-list" style={{ maxHeight: 220 }}>
               {queueSnapshot.map((q) => (
                 <div key={q.id} className="log-item">
                   <div className="flex-wrap" style={{ justifyContent: 'space-between' }}>
                     <strong>
-                      {EVENT_CODEBOOK[q.eventCode].label} (Dev {q.deviceId}, #{q.counter})
+                      {EVENT_CODEBOOK[q.eventCode].label} (Pkt {q.packetId})
                     </strong>
-                    <span className="pill info">Priority {q.priority}</span>
+                    <span
+                      className={`pill ${
+                        q.priorityTier === 'CRITICAL'
+                          ? 'bad'
+                          : q.priorityTier === 'HIGH'
+                            ? 'warn'
+                            : 'info'
+                      }`}
+                    >
+                      {q.priorityTier} ({q.priority})
+                    </span>
                   </div>
                   <div className="muted" style={{ marginTop: 4 }}>
                     Layers:{' '}
@@ -1028,7 +1651,7 @@ export const SenderView: React.FC<SenderViewProps> = ({
           <div className="card-header">
             <h3 className="card-title">Sender Log &amp; Binary ACKs ({ackHistory.length})</h3>
           </div>
-          <div className="log-list" style={{ maxHeight: 210 }}>
+          <div className="log-list" style={{ maxHeight: 220 }}>
             {txEvents.length === 0 ? (
               <p className="muted">Waiting for first transmission...</p>
             ) : (
