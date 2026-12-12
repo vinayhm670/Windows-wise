@@ -5,7 +5,7 @@
   "type": "module",
   "description": "FLOODGUARD 360 / ShortWindow multi-disaster emergency signalling system for unpredictable short network windows",
   "engines": {
-    "node": ">=24.0.0"
+    "node": "24.x"
   },
   "scripts": {
     "dev": "node scripts/dev.mjs",

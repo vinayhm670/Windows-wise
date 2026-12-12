@@ -52,7 +52,7 @@ app.get('/api/info', (_req, res) => {
 });
 
 // In production/demo mode (`npm start`), serve the built Vite React frontend
-const distClientDir = path.resolve(import.meta.dirname, '..', 'dist', 'client');
+const distClientDir = path.resolve(import.meta.dirname, '..', 'dist');
 if (!isDevMode && fs.existsSync(distClientDir)) {
   app.use(express.static(distClientDir));
   app.get('/{*splat}', (_req, res) => {
