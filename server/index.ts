@@ -36,6 +36,10 @@ const displayPort = isDevMode ? 3000 : port;
 const app = express();
 app.use(express.json());
 
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, uptimeSec: Math.round(process.uptime()) });
+});
+
 app.get('/api/info', (_req, res) => {
   const ips = getLocalLanIps();
   res.json({

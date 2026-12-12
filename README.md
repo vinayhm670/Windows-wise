@@ -20,6 +20,17 @@ npm start
 - **Laptop B (Receiver):** open `http://<SERVER_IP>:3000` (or `http://localhost:3000` if running the server on Laptop B) → pick **"I am the Receiver"**
 - **Solo Demo Fallback:** open `http://localhost:3000` → pick **"Solo demo (Fallback)"**
 
+## Cloud Deployment (Render / Railway / Node 24+)
+
+Because the backend serves persistent WebSockets (`/ws`) and uses Node 24's built-in `node:sqlite`, deploy to a full Node Web Service (not static hosting):
+
+- **Node Version:** `24` (configured in `.nvmrc`, `package.json` `engines`, and `render.yaml`)
+- **Build Command:** `npm install && npm run build`
+- **Start Command:** `npm start`
+- **Health Check:** `/api/health`
+
+Once deployed, open the **same deployed URL** on both Laptop A (**Sender**) and Laptop B (**Receiver**) with the same Room Code.
+
 ## Tests & Simulation
 
 ```bash

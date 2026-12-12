@@ -95,16 +95,21 @@ export const RolePicker: React.FC<RolePickerProps> = ({
             <div className="stat-label">Two-Laptop Setup</div>
             <div style={{ marginTop: 4, fontSize: '0.88rem' }}>
               <div>
-                <strong>Laptop B (Receiver / Server):</strong>{' '}
-                <span className="mono">{serverInfo.localUrl}</span>
+                <strong>Share This URL (Cloud or Same Device):</strong>{' '}
+                <span className="mono">{window.location.origin}</span>
               </div>
-              <div style={{ marginTop: 4 }}>
-                <strong>Laptop A (Sender):</strong>{' '}
-                {serverInfo.lanUrls.length > 0 ? (
-                  <span className="mono">{serverInfo.lanUrls.join(' or ')}</span>
-                ) : (
-                  <span className="muted">Connect Laptop B to hotspot/LAN to get LAN IP</span>
-                )}
+              {window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' ? (
+                <div style={{ marginTop: 4 }}>
+                  <strong>Other Laptop (Offline LAN):</strong>{' '}
+                  {serverInfo.lanUrls.length > 0 ? (
+                    <span className="mono">{serverInfo.lanUrls.join(' or ')}</span>
+                  ) : (
+                    <span className="muted">Connect to hotspot/LAN to see LAN IP</span>
+                  )}
+                </div>
+              ) : null}
+              <div className="muted" style={{ marginTop: 4 }}>
+                Open the same URL and enter the same Room Code on both Laptop A (Sender) and Laptop B (Receiver).
               </div>
             </div>
           </div>
