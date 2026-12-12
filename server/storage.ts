@@ -1,38 +1,20 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DisasterType, HistoricalReadingPoint, SensorSourceKind, SeverityLevel } from '../shared/types.js';
+import type {
+  DisasterStorageAdapter,
+  HistoricalReadingPoint,
+  PersistedAlertInput,
+  PersistedReadingInput,
+} from '../shared/types.js';
 
-export interface PersistedReadingInput {
-  room: string;
-  packetId: string;
-  deviceId: number;
-  disasterType: DisasterType;
-  eventCode: number;
-  value: number;
-  unit: string;
-  alertLevel: SeverityLevel;
-  sourceKind: SensorSourceKind;
-  createdAt: number;
-}
-
-export interface PersistedAlertInput {
-  room: string;
-  packetId: string;
-  deviceId: number;
-  disasterType: DisasterType;
-  severity: SeverityLevel;
-  title: string;
-  reason: string;
-  acked: boolean;
-  createdAt: number;
-}
+export type { PersistedAlertInput, PersistedReadingInput };
 
 /**
  * Lightweight SQLite store backed by Node 24's built-in node:sqlite (DatabaseSync).
  * Stores verified sensor readings and deduplicated disaster alerts per packetId.
  */
-export class DisasterStorage {
+export class DisasterStorage implements DisasterStorageAdapter {
   private db: DatabaseSync;
 
   constructor(dbPath = ':memory:') {

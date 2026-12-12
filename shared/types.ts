@@ -322,3 +322,35 @@ export interface StrategyTrialMetrics {
   meanTimeToFirstUsableAlertMs: number | null;
   meanBytesSentForCritical: number;
 }
+
+export interface PersistedReadingInput {
+  room: string;
+  packetId: string;
+  deviceId: number;
+  disasterType: DisasterType;
+  eventCode: number;
+  value: number;
+  unit: string;
+  alertLevel: SeverityLevel;
+  sourceKind: SensorSourceKind;
+  createdAt: number;
+}
+
+export interface PersistedAlertInput {
+  room: string;
+  packetId: string;
+  deviceId: number;
+  disasterType: DisasterType;
+  severity: SeverityLevel;
+  title: string;
+  reason: string;
+  acked: boolean;
+  createdAt: number;
+}
+
+export interface DisasterStorageAdapter {
+  recordReading(input: PersistedReadingInput): void;
+  recordAlert(input: PersistedAlertInput): void;
+  getRoomCounts(room: string): { readingsCount: number; alertsCount: number };
+  clearRoom(room: string): void;
+}

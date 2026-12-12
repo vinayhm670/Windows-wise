@@ -3,19 +3,24 @@ import type { ClientRole } from '../../shared/types.js';
 
 interface ServerInfo {
   port: number;
+  serverless?: boolean;
   lanUrls: string[];
   localUrl: string;
 }
 
 interface RolePickerProps {
   room: string;
+  customWsUrl: string;
   onChangeRoom: (nextRoom: string) => void;
+  onChangeCustomWsUrl: (nextUrl: string) => void;
   onSelectRole: (role: Exclude<ClientRole, 'picker'>) => void;
 }
 
 export const RolePicker: React.FC<RolePickerProps> = ({
   room,
+  customWsUrl,
   onChangeRoom,
+  onChangeCustomWsUrl,
   onSelectRole,
 }) => {
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
@@ -27,15 +32,19 @@ export const RolePicker: React.FC<RolePickerProps> = ({
         if (data?.ok) setServerInfo(data as ServerInfo);
       })
       .catch(() => {
-        // Offline / non-server static preview fallback
+        // Offline / static preview fallback
       });
   }, []);
+
+  const isVercelServerless = Boolean(serverInfo?.serverless);
 
   return (
     <div className="role-picker-wrap">
       <div className="hero-card">
         <div className="pill info" style={{ marginBottom: 12 }}>
-          Offline Local-Network Emergency Signalling (No Internet / No Cloud)
+          {isVercelServerless
+            ? 'Hosted on Vercel (Solo In-Browser Engine + Optional External WS Backend)'
+            : 'Offline Local-Network Emergency Signalling (No Internet / No Cloud)'}
         </div>
         <h1 style={{ margin: '0 0 8px', fontSize: '2rem' }}>
           FLOODGUARD 360 • The Short Window
@@ -46,9 +55,9 @@ export const RolePicker: React.FC<RolePickerProps> = ({
           when the next 3-second window opens.
         </p>
 
-        <div className="flex-wrap" style={{ justifyContent: 'center', marginBottom: 18 }}>
+        <div className="flex-wrap" style={{ justifyContent: 'center', marginBottom: 14 }}>
           <label htmlFor="room-code" className="muted" style={{ fontWeight: 600 }}>
-            Optional Room Code (pairs Laptop A &amp; Laptop B):
+            Room Code (pairs Laptop A &amp; Laptop B):
           </label>
           <input
             id="room-code"
@@ -61,12 +70,43 @@ export const RolePicker: React.FC<RolePickerProps> = ({
           />
         </div>
 
+        {isVercelServerless && (
+          <div
+            className="stat-box"
+            style={{
+              marginBottom: 16,
+              textAlign: 'left',
+              maxWidth: 660,
+              marginLeft: 'auto',
+              marginRight: 'auto',
+              borderColor: '#0284c7',
+            }}
+          >
+            <div style={{ fontSize: '0.86rem', marginBottom: 6 }}>
+              <strong>Vercel Mode Note:</strong> Vercel serverless hosting does not support
+              persistent WebSockets natively. Use <strong>Solo demo</strong> right here (all
+              features work live in-browser!), or paste a Render/Railway backend URL below to pair
+              two laptops over Vercel:
+            </div>
+            <div className="flex-wrap">
+              <input
+                type="text"
+                className="input-inline mono"
+                style={{ flex: 1, minWidth: 260 }}
+                value={customWsUrl}
+                onChange={(e) => onChangeCustomWsUrl(e.target.value)}
+                placeholder="Optional WS Backend URL (e.g. wss://floodguard-shortwindow.onrender.com)"
+              />
+            </div>
+          </div>
+        )}
+
         <div className="role-grid">
           <button className="role-btn" onClick={() => onSelectRole('sender')}>
             <h2>I am the Sender</h2>
             <p>
-              Run on <strong>Laptop A</strong>. Simulates the Flood Gauge (automatic) or
-              SOS Beacon (manual), enforces the short window gate &amp; 40 B/s link limit.
+              Run on <strong>Laptop A</strong>. Simulates the Flood Sensor (10–17), all 10
+              disasters &amp; SOS Beacon, enforces the 3-second window gate &amp; 40 B/s link.
             </p>
           </button>
 
@@ -74,15 +114,19 @@ export const RolePicker: React.FC<RolePickerProps> = ({
             <h2>I am the Receiver</h2>
             <p>
               Run on <strong>Laptop B</strong>. Displays the backend Decision Agent, live
-              alert level, rescuer summary, window timeline, and missing-heartbeat monitor.
+              disaster alerts, rescuer summary, window timeline, and missing-heartbeat monitor.
             </p>
           </button>
 
-          <button className="role-btn" onClick={() => onSelectRole('solo')}>
-            <h2>Solo demo (Fallback)</h2>
+          <button
+            className="role-btn"
+            style={isVercelServerless ? { borderColor: '#22c55e' } : undefined}
+            onClick={() => onSelectRole('solo')}
+          >
+            <h2>Solo demo {isVercelServerless ? '(Recommended on Vercel)' : '(Fallback)'}</h2>
             <p>
-              Shows Sender and Receiver side-by-side on one screen over localhost if
-              the two-laptop hotspot/LAN link fails.
+              Shows Sender and Receiver side-by-side on one screen—runs live over localhost or
+              directly in-browser on Vercel.
             </p>
           </button>
         </div>
@@ -95,10 +139,11 @@ export const RolePicker: React.FC<RolePickerProps> = ({
             <div className="stat-label">Two-Laptop Setup</div>
             <div style={{ marginTop: 4, fontSize: '0.88rem' }}>
               <div>
-                <strong>Share This URL (Cloud or Same Device):</strong>{' '}
+                <strong>Share This URL:</strong>{' '}
                 <span className="mono">{window.location.origin}</span>
               </div>
-              {window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' ? (
+              {!isVercelServerless &&
+              (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') ? (
                 <div style={{ marginTop: 4 }}>
                   <strong>Other Laptop (Offline LAN):</strong>{' '}
                   {serverInfo.lanUrls.length > 0 ? (
@@ -109,7 +154,9 @@ export const RolePicker: React.FC<RolePickerProps> = ({
                 </div>
               ) : null}
               <div className="muted" style={{ marginTop: 4 }}>
-                Open the same URL and enter the same Room Code on both Laptop A (Sender) and Laptop B (Receiver).
+                {isVercelServerless && !customWsUrl
+                  ? 'Without an external WS backend URL, Solo demo runs everything live on one screen.'
+                  : 'Open the same URL and enter the same Room Code on both Laptop A (Sender) and Laptop B (Receiver).'}
               </div>
             </div>
           </div>

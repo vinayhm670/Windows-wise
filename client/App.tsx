@@ -18,6 +18,13 @@ import {
 export const App: React.FC = () => {
   const [role, setRole] = useState<ClientRole>('picker');
   const [room, setRoom] = useState<string>('DEMO');
+  const [customWsUrl, setCustomWsUrl] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('shortwindow_ws_url') ?? '';
+    } catch {
+      return '';
+    }
+  });
   const [activeTab, setActiveTab] = useState<'live' | 'disaster' | 'comparison'>('live');
 
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>('disconnected');
@@ -57,18 +64,23 @@ export const App: React.FC = () => {
     }
 
     const normalizedRoom = room.trim().toUpperCase() || 'DEMO';
-    const client = new ShortWindowWsClient(role, normalizedRoom, {
-      onStatusChange: (status) => setWsStatus(status),
-      onRoomMeta: (meta) => setRoomMeta(meta),
-      onDashboardState: (state) => setDashboard(state),
-      onAck: (ack) => {
-        const nextSeq = ++ackSeqRef.current;
-        setAckFeed((prev) => [...prev.slice(-30), { seq: nextSeq, ack }]);
-        setAckHistory((prev) => [ack, ...prev].slice(0, 40));
+    const client = new ShortWindowWsClient(
+      role,
+      normalizedRoom,
+      {
+        onStatusChange: (status) => setWsStatus(status),
+        onRoomMeta: (meta) => setRoomMeta(meta),
+        onDashboardState: (state) => setDashboard(state),
+        onAck: (ack) => {
+          const nextSeq = ++ackSeqRef.current;
+          setAckFeed((prev) => [...prev.slice(-30), { seq: nextSeq, ack }]);
+          setAckHistory((prev) => [ack, ...prev].slice(0, 40));
+        },
       },
-    });
+      customWsUrl
+    );
     wsClientRef.current = client;
-    client.connect();
+    void client.connect();
 
     return () => {
       client.disconnect();
@@ -76,7 +88,7 @@ export const App: React.FC = () => {
         wsClientRef.current = null;
       }
     };
-  }, [role, room]);
+  }, [role, room, customWsUrl]);
 
   const sendBinary = useCallback((bytes: Uint8Array) => {
     return wsClientRef.current?.sendBinary(bytes) ?? false;
@@ -120,12 +132,23 @@ export const App: React.FC = () => {
     senderExternalRef.current = controls;
   }, []);
 
+  const handleChangeCustomWsUrl = useCallback((nextUrl: string) => {
+    setCustomWsUrl(nextUrl);
+    try {
+      window.localStorage.setItem('shortwindow_ws_url', nextUrl);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
   if (role === 'picker') {
     return (
       <div className="app-shell">
         <RolePicker
           room={room}
+          customWsUrl={customWsUrl}
           onChangeRoom={setRoom}
+          onChangeCustomWsUrl={handleChangeCustomWsUrl}
           onSelectRole={(chosen) => {
             setRole(chosen);
             setActiveTab('live');
@@ -154,7 +177,13 @@ export const App: React.FC = () => {
 
         <div className="topbar-pills">
           <span className={`pill ${connected ? 'ok' : 'bad'}`}>
-            {connected ? 'WS Connected' : wsStatus === 'connecting' ? 'Connecting...' : 'Disconnected'}
+            {connected
+              ? roomMeta.transportMode === 'vercel_local'
+                ? 'Vercel Local Engine'
+                : 'WS Connected'
+              : wsStatus === 'connecting'
+                ? 'Connecting...'
+                : 'Disconnected'}
           </span>
           <span className={`pill ${roomMeta.paired ? 'ok' : 'warn'}`}>
             {roomMeta.paired

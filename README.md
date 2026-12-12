@@ -31,6 +31,12 @@ Because the backend serves persistent WebSockets (`/ws`) and uses Node 24's buil
 
 Once deployed, open the **same deployed URL** on both Laptop A (**Sender**) and Laptop B (**Receiver**) with the same Room Code.
 
+## Vercel Deployment (`vercel.json` + `/api/*`)
+
+- `vercel.json` builds `dist/client` and maps `/api/health` and `/api/info` as Vercel Serverless Functions.
+- On Vercel without an external WebSocket server, **Solo demo** runs live directly in-browser via the shared SWBP `DecisionEngine`.
+- To pair **two separate laptops** through a Vercel frontend, enter your Render/Railway WebSocket backend URL (e.g., `wss://floodguard-shortwindow.onrender.com`) in the Role Picker's optional backend field (or set `VITE_WS_URL` in Vercel Environment Variables).
+
 ## Tests & Simulation
 
 ```bash
