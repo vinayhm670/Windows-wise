@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { AckFrame, ClientRole, RoomDashboardState } from '../shared/types.js';
 import { ComparisonView } from './components/ComparisonView.js';
 import { DisasterDashboard } from './components/DisasterDashboard.js';
+import { LiveMapView } from './components/LiveMapView.js';
 import { ReceiverView } from './components/ReceiverView.js';
 import { RolePicker } from './components/RolePicker.js';
 import { SenderView, type SenderExternalControls } from './components/SenderView.js';
@@ -9,6 +10,7 @@ import {
   createInitialDisasterStates,
   type LocalSensorState,
 } from './protocol/disasterEngine.js';
+import type { QueuedMessage } from './protocol/priorityQueue.js';
 import {
   ShortWindowWsClient,
   type RoomMetaInfo,
@@ -25,7 +27,7 @@ export const App: React.FC = () => {
       return '';
     }
   });
-  const [activeTab, setActiveTab] = useState<'live' | 'disaster' | 'comparison'>('live');
+  const [activeTab, setActiveTab] = useState<'live' | 'live_map' | 'disaster' | 'comparison'>('live');
 
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>('disconnected');
   const [roomMeta, setRoomMeta] = useState<RoomMetaInfo>({
@@ -50,6 +52,8 @@ export const App: React.FC = () => {
   );
   const [pendingEmergencyPackets, setPendingEmergencyPackets] = useState<number>(0);
   const [deliveredBySenderCount, setDeliveredBySenderCount] = useState<number>(0);
+  const [queueItems, setQueueItems] = useState<QueuedMessage[]>([]);
+  const [ackedPacketByDevice, setAckedPacketByDevice] = useState<Record<number, string>>({});
 
   const wsClientRef = useRef<ShortWindowWsClient | null>(null);
   const senderExternalRef = useRef<SenderExternalControls | null>(null);
@@ -123,10 +127,20 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const handleQueueStatsChange = useCallback((pending: number, delivered: number) => {
-    setPendingEmergencyPackets(pending);
-    setDeliveredBySenderCount(delivered);
-  }, []);
+  const handleQueueStatsChange = useCallback(
+    (
+      pending: number,
+      delivered: number,
+      items: QueuedMessage[],
+      ackedMap: Record<number, string>
+    ) => {
+      setPendingEmergencyPackets(pending);
+      setDeliveredBySenderCount(delivered);
+      setQueueItems(items);
+      setAckedPacketByDevice(ackedMap);
+    },
+    []
+  );
 
   const registerExternalControls = useCallback((controls: SenderExternalControls) => {
     senderExternalRef.current = controls;
@@ -209,6 +223,12 @@ export const App: React.FC = () => {
             Live System
           </button>
           <button
+            className={`btn btn-sm ${activeTab === 'live_map' ? 'btn-primary' : ''}`}
+            onClick={() => setActiveTab('live_map')}
+          >
+            Live Map
+          </button>
+          <button
             className={`btn btn-sm ${activeTab === 'disaster' ? 'btn-primary' : ''}`}
             onClick={() => setActiveTab('disaster')}
           >
@@ -228,6 +248,32 @@ export const App: React.FC = () => {
 
       <main className="main-container">
         {activeTab === 'comparison' && <ComparisonView />}
+
+        {activeTab === 'live_map' && (
+          <LiveMapView
+            role={role}
+            wsConnected={connected}
+            networkOnline={networkOnline}
+            windowOpen={windowBanner.open}
+            windowRemainingMs={windowBanner.remainingMs}
+            localSensors={localSensors}
+            dashboard={dashboard}
+            queueItems={queueItems}
+            ackedPacketByDevice={ackedPacketByDevice}
+            onChangeNetworkOnline={role !== 'receiver' ? setNetworkOnline : undefined}
+            onOpenWindowNow={
+              role !== 'receiver' ? () => senderExternalRef.current?.openWindowNow() : undefined
+            }
+            onInjectDisasterReading={
+              role !== 'receiver'
+                ? (devId, val) => senderExternalRef.current?.injectDisasterReading(devId, val)
+                : undefined
+            }
+            onResetFloodToTen={
+              role !== 'receiver' ? () => senderExternalRef.current?.resetFloodToTen() : undefined
+            }
+          />
+        )}
 
         {activeTab === 'disaster' && (
           <DisasterDashboard

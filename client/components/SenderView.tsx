@@ -37,6 +37,8 @@ import { DemoScriptBar } from './DemoScriptBar.js';
 
 export interface SenderExternalControls {
   injectDisasterReading: (deviceId: number, value: number) => void;
+  openWindowNow: () => void;
+  resetFloodToTen: () => void;
 }
 
 interface SenderViewProps {
@@ -49,7 +51,12 @@ interface SenderViewProps {
   localSensors: Record<number, LocalSensorState>;
   onUpdateLocalSensor: (deviceId: number, nextState: LocalSensorState) => void;
   onToggleSourceKind: (deviceId: number) => void;
-  onQueueStatsChange?: (pendingEmergency: number, deliveredCount: number) => void;
+  onQueueStatsChange?: (
+    pendingEmergency: number,
+    deliveredCount: number,
+    queueItems: QueuedMessage[],
+    ackedPacketByDevice: Record<number, string>
+  ) => void;
   registerExternalControls?: (controls: SenderExternalControls) => void;
   sendBinary: (bytes: Uint8Array) => boolean;
   sendControl: (payload: Record<string, unknown>) => boolean;
@@ -133,6 +140,7 @@ export const SenderView: React.FC<SenderViewProps> = ({
   const stepperRef = useRef(new WindowStreamStepper());
   const counterRef = useRef<number>(1);
   const processedAckSeqRef = useRef<number>(0);
+  const ackedByDeviceRef = useRef<Record<number, string>>({});
   const previousSentFrameRef = useRef<Uint8Array | null>(null);
   const inspectorRef = useRef<HTMLDivElement | null>(null);
 
@@ -175,10 +183,13 @@ export const SenderView: React.FC<SenderViewProps> = ({
 
   const refreshQueueSnapshot = useCallback(() => {
     queueRef.current.saveToLocalStorage();
-    setQueueSnapshot(queueRef.current.getSnapshot());
+    const snap = queueRef.current.getSnapshot();
+    setQueueSnapshot(snap);
     onQueueStatsChange?.(
       queueRef.current.getPendingEmergencyCount(),
-      queueRef.current.getDeliveredCount()
+      queueRef.current.getDeliveredCount(),
+      snap,
+      { ...ackedByDeviceRef.current }
     );
   }, [onQueueStatsChange]);
 
@@ -217,8 +228,14 @@ export const SenderView: React.FC<SenderViewProps> = ({
           ack.counter,
           ack.layerNumber as LayerNumber
         );
-        if (ack.deviceId === 101 && !queueRef.current.getSnapshot().some((q) => q.deviceId === 101 && q.counter === ack.counter)) {
-          setLastAckedFloodPacketId(`${ack.deviceId}-${ack.counter}`);
+        const stillPending = queueRef.current
+          .getSnapshot()
+          .some((q) => q.deviceId === ack.deviceId && q.counter === ack.counter);
+        if (!stillPending) {
+          ackedByDeviceRef.current[ack.deviceId] = `${ack.deviceId}-${ack.counter}`;
+          if (ack.deviceId === 101) {
+            setLastAckedFloodPacketId(`${ack.deviceId}-${ack.counter}`);
+          }
         }
         pushTxEvent(
           `ACK ${ack.ackCode} (${ackDef?.label ?? ''}) for pkt ${ack.deviceId}-${ack.counter}`
@@ -303,10 +320,6 @@ export const SenderView: React.FC<SenderViewProps> = ({
     },
     [batteryPercent, enqueueMessage, onUpdateLocalSensor, pushTxEvent]
   );
-
-  useEffect(() => {
-    registerExternalControls?.({ injectDisasterReading });
-  }, [registerExternalControls, injectDisasterReading]);
 
   // Continuous Progressive Flood Sensor Loop (10 -> 11 -> 12 -> 13 -> 14 -> 15 -> 16 -> 17)
   // Runs INDEPENDENTLY of network availability!
@@ -424,6 +437,18 @@ export const SenderView: React.FC<SenderViewProps> = ({
     },
     [windowDurationSec, linkSpeedBps, onWindowStateChange, sendControl, pushTxEvent]
   );
+
+  useEffect(() => {
+    registerExternalControls?.({
+      injectDisasterReading,
+      openWindowNow: () => triggerOpenWindow(),
+      resetFloodToTen: () => {
+        stopScenarioRunner();
+        setScenarioStatus(null);
+        injectDisasterReading(101, 10);
+      },
+    });
+  }, [registerExternalControls, injectDisasterReading, triggerOpenWindow]);
 
   // Immediately close open window if user drops the network mid-demo
   useEffect(() => {
